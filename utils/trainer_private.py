@@ -168,16 +168,31 @@ class TrainerPrivate(object):
         return accuracy(pred, target)[0]
 
     def local_update(self, dataloader, local_ep, lr, client_id, **kwargs):
+        """本地更新。
+
+        两段式训练 (Mode B 攻击语义):
+        - **联邦段** (local_ep 轮): 联邦学习的一部分, 恶意客户端与诚实客户端一致。
+        - **攻击段** (attack_epochs 轮, 仅恶意客户端): 独立于联邦训练之外的
+          额外微调, 用来破坏水印 —— 这一段结束后**不**把权威水印写回模型。
+
+        Args:
+            attack_epochs: 攻击段的额外微调轮数 (0 = 不做攻击)。
+            skip_watermark_restore: 攻击段结束后跳过参数恢复 (不写回权威水印)。
+                仅恶意客户端的攻击段为 True。
+        """
         self.model.to(self.device)  # 确保模型在正确的设备上
         self.model.train()
-        
+
         # 提取 current_epoch 和 total_epochs（用于全局学习率调度）
         current_epoch = kwargs.get('current_epoch', 0)
         total_epochs = kwargs.get('total_epochs', 100)
 
-        # 恶意客户端不执行参数恢复：本地训练结束后不把权威水印写回模型。
-        # （仅恶意客户端为 True；正常客户端保持原行为。）
+        # 恶意客户端不执行参数恢复：攻击段结束后不把权威水印写回模型。
+        # （仅恶意客户端的攻击段为 True；联邦段始终写回。）
         skip_watermark_restore = bool(kwargs.get('skip_watermark_restore', False))
+
+        # 攻击段的额外微调轮数 (0 = 不做攻击)
+        attack_epochs = int(kwargs.get('attack_epochs', 0) or 0)
         
         # 如果启用学习率调度器，根据全局轮次计算当前学习率
         if self.args and getattr(self.args, 'use_lr_scheduler', False):
@@ -201,47 +216,60 @@ class TrainerPrivate(object):
 
         epoch_loss, epoch_acc = [], []
 
-        for epoch in range(local_ep):
-            loss_meter = 0.0
-            acc_meter = 0.0
-            run_count = 0  # 统计总样本数
+        def _run_phase(n_epochs, phase_tag):
+            """跑 n_epochs 轮本地训练。普通 trainer 不做梯度缩放, 两段行为一致。"""
+            for epoch in range(n_epochs):
+                loss_meter = 0.0
+                acc_meter = 0.0
+                run_count = 0  # 统计总样本数
 
-            for batch_idx, (x, y) in enumerate(dataloader):
-                x, y = x.to(self.device), y.to(self.device)
-                self.optimizer.zero_grad()
+                for batch_idx, (x, y) in enumerate(dataloader):
+                    x, y = x.to(self.device), y.to(self.device)
+                    self.optimizer.zero_grad()
 
-                # 前向传播
-                pred = self.model(x)
+                    # 前向传播
+                    pred = self.model(x)
 
-                # 计算损失
-                loss = self.get_loss_function(pred, y)
+                    # 计算损失
+                    loss = self.get_loss_function(pred, y)
 
-                # 计算准确率（按样本加权）
-                batch_acc = self._compute_accuracy(pred, y)
-                acc_meter += batch_acc.item() * x.size(0) / 100.0
+                    # 计算准确率（按样本加权）
+                    batch_acc = self._compute_accuracy(pred, y)
+                    acc_meter += batch_acc.item() * x.size(0) / 100.0
 
-                # 反向传播
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
-                self.optimizer.step()
+                    # 反向传播
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                    self.optimizer.step()
 
-                # 记录损失（按样本加权）
-                loss_meter += loss.item() * x.size(0)
-                run_count += x.size(0)
+                    # 记录损失（按样本加权）
+                    loss_meter += loss.item() * x.size(0)
+                    run_count += x.size(0)
 
-            # 样本平均
-            loss_meter /= run_count
-            acc_meter /= run_count
+                # 样本平均
+                loss_meter /= run_count
+                acc_meter /= run_count
 
-            epoch_loss.append(loss_meter)
-            epoch_acc.append(acc_meter)
+                epoch_loss.append(loss_meter)
+                epoch_acc.append(acc_meter)
 
-            # 简洁输出：只在最后epoch打印
-            if epoch + 1 == local_ep:
-                from tqdm import tqdm
-                tqdm.write(f"C{client_id} E{epoch+1}/{local_ep}: L={loss_meter:.4f} A={acc_meter:.4f} LR={adjusted_lr:.6f}")
+                # 简洁输出：只在最后epoch打印
+                if epoch + 1 == n_epochs:
+                    from tqdm import tqdm
+                    tqdm.write(f"C{client_id} {phase_tag} E{epoch+1}/{n_epochs}: "
+                               f"L={loss_meter:.4f} A={acc_meter:.4f} LR={adjusted_lr:.6f}")
 
-        # 本地训练结束后，进行水印嵌入
+        # ---- 联邦段: local_ep 轮 ----
+        _run_phase(local_ep, 'FL')
+
+        # ---- 攻击段: attack_epochs 轮, 独立于联邦训练之外的额外微调 ----
+        # 顺序很关键:
+        #   联邦段 -> 写回权威水印 -> 攻击段 -> (不写回)
+        # 攻击段在写回之后执行, 才能把刚写进去的权威水印冲淡掉, 这正是
+        # "恶意客户端通过微调破坏水印" 的语义。
+        # 攻击段结束后**不**再写回权威水印 (skip_watermark_restore=True)。
+
+        # 本地训练结束后，进行水印嵌入 (联邦段写回, 攻击段不写回)
         # 恶意客户端 (skip_watermark_restore=True) 跳过这一步，即"不执行参数恢复"
         if (not skip_watermark_restore) and self.args is not None and getattr(self.args, 'use_key_matrix', False):
             try:
@@ -319,6 +347,13 @@ class TrainerPrivate(object):
                         
             except Exception as e:
                 print(f"[Watermark Warning] Failed to embed watermark for client {client_id}: {e}")
+
+        # ---- 攻击段: attack_epochs 轮 (在写回权威水印之后执行) ----
+        # 独立于联邦训练之外的额外微调, 用来冲淡刚写进去的权威水印。
+        # 攻击段结束后**不**再写回权威水印 —— 这正是"恶意客户端通过微调
+        # 破坏水印"的语义。attack_epochs=0 时不执行。
+        if attack_epochs and attack_epochs > 0:
+            _run_phase(attack_epochs, 'ATK')
 
         # 如果启用差分隐私（DP），为每个参数添加噪声
         if self.dp:

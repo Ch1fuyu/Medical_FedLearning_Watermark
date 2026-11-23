@@ -113,11 +113,19 @@ def parser_args():
     #   - **不执行**水印梯度缩放 (skip_gradient_scaling=True)
     #   - **不执行**参数恢复 (不把权威水印写回模型)
     #
+    # 这 N 轮是**追加**在联邦本地训练之后的, 不是替换掉它:
+    #   恶意客户端每轮 = 联邦段 local_ep 轮 (与诚实客户端一致)
+    #                 + 攻击段 malicious_ft_epochs 轮 (不保护水印)
+    # 攻击段在"写回权威水印"之后执行, 才能把刚写进去的水印冲淡掉。
+    #
     # 注意: 该值**不影响**正常客户端的联邦训练步长, 与 --local_ep 相互独立。
+    # 取值 0 时恶意客户端与诚实客户端完全等价 (攻击强度为 0 的干净对照点)。
     parser.add_argument('--malicious_ft_epochs', type=int, default=10,
                         help='extra fine-tuning epochs performed by the malicious client '
-                             'after its normal local training (Mode B: local fine-tuning attack). '
-                             '0 disables the extra fine-tuning. '
+                             'AFTER its normal local training (Mode B: local fine-tuning '
+                             'attack). This is APPENDED to, not replacing, the normal '
+                             'local_ep rounds. 0 disables the extra fine-tuning, making '
+                             'the malicious client behave exactly like an honest one. '
                              'Does not affect honest clients.')
 
     # ========================= 差分隐私参数 ========================

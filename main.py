@@ -467,35 +467,39 @@ class FederatedLearningOnChestMNIST(Experiment):
                 # 使用下发给该客户端的定制模型作为起点
                 self.model.load_state_dict(self.customized_models[idx])
 
-                # 判断是否为恶意客户端（跳过梯度缩放）
+                # 判断是否为恶意客户端
                 is_malicious = (idx == self.current_malicious_client)
-                skip_gradient_scaling = is_malicious
 
-                # 恶意客户端的本地微调轮数 (Mode B: 本地微调攻击)。
-                # 正常客户端保持联邦本地步长 self.local_ep 不变；
-                # 恶意客户端改用 --malicious_ft_epochs (默认 10 轮),
-                # 用以把下发模型中写入的权威水印冲淡得更彻底。
-                if is_malicious:
-                    client_local_ep = self.malicious_ft_epochs
-                    if client_local_ep > 0:
-                        logging.info(
-                            f"[本地微调攻击] 客户端 {idx} 本轮微调 {client_local_ep} 轮 "
-                            f"(联邦本地步长={self.local_ep}) | 不执行梯度缩放, 不执行参数恢复"
-                        )
-                else:
-                    client_local_ep = self.local_ep
+                # 两段式训练 (Mode B 攻击语义):
+                #   联邦段 local_ep 轮 —— 联邦学习的一部分。恶意客户端在这一段
+                #     与诚实客户端完全一致 (照常做水印梯度缩放, 照常写回权威水印)。
+                #   攻击段 malicious_ft_epochs 轮 —— 独立于联邦训练之外的额外
+                #     微调, 专门用来破坏水印 (不缩放梯度, 不写回权威水印)。
+                #
+                # 因此恶意客户端**不**影响诚实客户端的联邦训练步长,
+                # 也不顶掉自己的联邦那几轮 —— 是在联邦结果之上追加攻击。
+                # malicious_ft_epochs=0 时, 恶意客户端 ≡ 诚实客户端 (干净对照点)。
+                attack_epochs = self.malicious_ft_epochs if is_malicious else 0
+                if is_malicious and attack_epochs > 0:
+                    logging.info(
+                        f"[本地微调攻击] 客户端 {idx} 本轮: 联邦 {self.local_ep} 轮 "
+                        f"+ 攻击微调 {attack_epochs} 轮 | 攻击段不执行梯度缩放, 不执行参数恢复"
+                    )
 
                 # 统一调用：始终传入 current_epoch/total_epochs；
                 # 普通 Trainer 会通过 **kwargs 忽略
                 local_w, local_loss, local_acc = self.trainer.local_update(
                     dataloader=local_train_loader[idx],
-                    local_ep=client_local_ep,
+                    local_ep=self.local_ep,
                     lr=self.lr,
                     client_id=idx,
                     current_epoch=epoch,
                     total_epochs=self.epochs,
-                    skip_gradient_scaling=skip_gradient_scaling,
-                    # 恶意客户端不把权威水印写回模型 (即"不执行参数恢复")
+                    # 攻击段的额外微调轮数 (0 = 不做攻击)
+                    attack_epochs=attack_epochs,
+                    # 攻击段跳过水印梯度缩放 (联邦段不受影响)
+                    skip_gradient_scaling=is_malicious,
+                    # 攻击段结束后不把权威水印写回模型 (即"不执行参数恢复")
                     skip_watermark_restore=is_malicious
                 )
 
@@ -679,16 +683,20 @@ class FederatedLearningOnChestMNIST(Experiment):
                 stats_row['autoencoder_performance'] = None
             
             # 添加增强水印系统统计信息
+            # 注意: normal 模式下 trainer 没有 multi_loss, 这里必须给一个空字典
+            #       兜底, 否则下面 multi_loss_stats['prevGM'] 会 UnboundLocalError。
             if hasattr(self.trainer, 'multi_loss'):
                 multi_loss_stats = self.trainer.multi_loss.get_stats()
+            else:
+                multi_loss_stats = {}
             stats_row.update({
-                'prevGM': float(multi_loss_stats['prevGM']),
-                'prevGH': float(multi_loss_stats['prevGH']),
-                'prevRatio': float(multi_loss_stats['prevRatio']),
-                'current_grad_M': float(multi_loss_stats['current_grad_M']),
-                'current_grad_H': float(multi_loss_stats['current_grad_H']),
-                'current_var_M': float(multi_loss_stats['current_var_M']),
-                'current_var_H': float(multi_loss_stats['current_var_H']),
+                'prevGM': _to_float_or_none(multi_loss_stats.get('prevGM')),
+                'prevGH': _to_float_or_none(multi_loss_stats.get('prevGH')),
+                'prevRatio': _to_float_or_none(multi_loss_stats.get('prevRatio')),
+                'current_grad_M': _to_float_or_none(multi_loss_stats.get('current_grad_M')),
+                'current_grad_H': _to_float_or_none(multi_loss_stats.get('current_grad_H')),
+                'current_var_M': _to_float_or_none(multi_loss_stats.get('current_var_M')),
+                'current_var_H': _to_float_or_none(multi_loss_stats.get('current_var_H')),
             })
 
             # ---- 运行时诊断：受 watermark_grad_target_ratio 直接影响的量 ----
