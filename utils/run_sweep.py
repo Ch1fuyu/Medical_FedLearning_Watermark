@@ -103,8 +103,8 @@ BASE_CONFIG = {
 #
 # 注意: 用 --leak_interval 0 关检测会**连恶意客户端一起取消**, 与本开关
 # 语义相近但走的是另一条代码路径, 请勿混用。
-ENABLE_LEAK_TRACING = True   # Mode A: 泄漏模拟 + 追踪
-ENABLE_WM_DETECTION = True   # Mode B: 训练后泄漏 + 水印相似度检测
+ENABLE_LEAK_TRACING = False   # Mode A: 泄漏模拟 + 追踪
+ENABLE_WM_DETECTION = False   # Mode B: 训练后泄漏 + 水印相似度检测
 
 # 两个检测都关时, 是否仍保留恶意客户端的清洗式微调攻击。
 # 默认 False (省时间); 置 True 等价于命令行加 --keep_malicious_attack。
@@ -120,11 +120,11 @@ KEEP_MALICIOUS_ATTACK = False
 #   '0.3' -> 默认值
 #   '0.5' -> 弱压制
 #   '0.8' -> 极弱压制（几乎只压制超出部分）
-GRAD_TARGET_RATIOS = ['0']
+GRAD_TARGET_RATIOS = ['0', '0.1', '0.3', '0.5', '0.7']
 
 DATASETS = ['chestmnist']
 MODELS = ['alexnet']
-CLIENT_NUMS = ['5']
+CLIENT_NUMS = ['5', '10', '20']
 
 
 def _ratio_tag(ratio: str) -> str:
@@ -177,18 +177,20 @@ def build_experiments():
         name = '_'.join(name_parts) or 'exp'
 
         # 检测开关: 关闭时在命令行加上对应的 --no_xxx 标志。
+        # 注意这几个是 argparse 的 store_false 开关, **不接值**,
+        # build_command 会识别 FLAG_ARGS 并只输出参数名本身。
         # 目录名带上 nolt / nodet / noatt 后缀, 避免与"全开检测"的实验结果混在一起。
         if not ENABLE_LEAK_TRACING:
-            params['--no_leak_tracing'] = 'True'
+            params['--no_leak_tracing'] = True
             name_parts.append('nolt')
         if not ENABLE_WM_DETECTION:
-            params['--no_wm_detection'] = 'True'
+            params['--no_wm_detection'] = True
             name_parts.append('nodet')
         if not ENABLE_LEAK_TRACING and not ENABLE_WM_DETECTION:
             # 两个检测都关 -> 恶意客户端的清洗式微调也会被 args.py 自动取消
             # (malicious_ft_epochs 10 -> 0), 训练退化为干净基线, 省掉约 45% 时间。
             if KEEP_MALICIOUS_ATTACK:
-                params['--keep_malicious_attack'] = 'True'
+                params['--keep_malicious_attack'] = True
             else:
                 name_parts.append('noatt')
         name = '_'.join(name_parts) or 'exp'
@@ -206,6 +208,16 @@ def build_experiments():
         })
 
     return experiments
+
+
+#: 这些参数在 main.py 里是 argparse 的 store_true / store_false 开关,
+#: **不接值**。构建命令行时必须只输出参数名本身, 否则 argparse 会把
+#: 后面的 "True" 当成多余的位置参数而报 unrecognized arguments。
+FLAG_ARGS = {
+    '--no_leak_tracing',
+    '--no_wm_detection',
+    '--keep_malicious_attack',
+}
 
 
 #: 兼容旧写法：模块级直接暴露实验列表
@@ -237,6 +249,10 @@ def build_command(exp_config):
         if key == 'name':  # 跳过名称字段
             continue
         cmd.append(key)
+        if key in FLAG_ARGS:
+            # 布尔开关不接值 (argparse 的 store_true / store_false),
+            # 直接把 "True" 当位置参数传过去会报 unrecognized arguments。
+            continue
         cmd.append(str(value))
 
     return cmd
