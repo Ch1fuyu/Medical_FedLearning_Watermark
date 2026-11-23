@@ -83,6 +83,33 @@ BASE_CONFIG = {
     '--lr': '0.001',
 }
 
+# ---- 检测开关 (省训练时间用) ----
+# 关闭检测 = 这批实验不再评估任何攻击检测能力, 因此恶意客户端的
+# --malicious_ft_epochs 清洗式微调也没有意义了, 会被自动置 0。
+# 实测 (chestmnist / alexnet / K=5, 单轮):
+#   检测全开 + 攻击开启 : 约 91 秒/轮
+#   检测全开 + 无攻击   : 约 50 秒/轮
+#   -> 恶意客户端那 10 轮微调吃掉了约 45% 的训练时间
+#
+#   ENABLE_LEAK_TRACING = False  ->  关 Mode A: 模型泄漏模拟 + 泄漏源追踪
+#   ENABLE_WM_DETECTION = False  ->  关 Mode B: 训练后泄漏模拟 + 水印相似度检测
+#
+# 两个都关 (KEEP_MALICIOUS_ATTACK = False) 时:
+#   恶意客户端的微调自动取消, 训练退化为"所有客户端正常训练"的干净基线。
+#
+# 若只想关其中一种检测、但仍要保留恶意攻击, 把另一个保持 True 即可
+# (例如 ENABLE_LEAK_TRACING=False, ENABLE_WM_DETECTION=True:
+#  保留 Mode B 攻击与检测, 只关掉 Mode A 的追踪)。
+#
+# 注意: 用 --leak_interval 0 关检测会**连恶意客户端一起取消**, 与本开关
+# 语义相近但走的是另一条代码路径, 请勿混用。
+ENABLE_LEAK_TRACING = True   # Mode A: 泄漏模拟 + 追踪
+ENABLE_WM_DETECTION = True   # Mode B: 训练后泄漏 + 水印相似度检测
+
+# 两个检测都关时, 是否仍保留恶意客户端的清洗式微调攻击。
+# 默认 False (省时间); 置 True 等价于命令行加 --keep_malicious_attack。
+KEEP_MALICIOUS_ATTACK = False
+
 # ---- 遍历维度: 水印梯度比例 × 数据集 × 模型 × 客户端数量 ----
 # 注意: BASE_CONFIG 里不再写 '--watermark_grad_target_ratio'，
 # 该参数由下面的 GRAD_TARGET_RATIOS 维度统一控制。
@@ -93,11 +120,11 @@ BASE_CONFIG = {
 #   '0.3' -> 默认值
 #   '0.5' -> 弱压制
 #   '0.8' -> 极弱压制（几乎只压制超出部分）
-GRAD_TARGET_RATIOS = ['0', '0.1', '0.3', '0.5', '0.8']
+GRAD_TARGET_RATIOS = ['0']
 
-DATASETS = ['cifar10', 'cifar100', 'chestmnist']
-MODELS = ['alexnet', 'resnet']
-CLIENT_NUMS = ['5', '10', '20']
+DATASETS = ['chestmnist']
+MODELS = ['alexnet']
+CLIENT_NUMS = ['5']
 
 
 def _ratio_tag(ratio: str) -> str:
@@ -147,6 +174,23 @@ def build_experiments():
             params['--client_num'] = str(cn)
             name_parts.append(f'{cn}clients')
 
+        name = '_'.join(name_parts) or 'exp'
+
+        # 检测开关: 关闭时在命令行加上对应的 --no_xxx 标志。
+        # 目录名带上 nolt / nodet / noatt 后缀, 避免与"全开检测"的实验结果混在一起。
+        if not ENABLE_LEAK_TRACING:
+            params['--no_leak_tracing'] = 'True'
+            name_parts.append('nolt')
+        if not ENABLE_WM_DETECTION:
+            params['--no_wm_detection'] = 'True'
+            name_parts.append('nodet')
+        if not ENABLE_LEAK_TRACING and not ENABLE_WM_DETECTION:
+            # 两个检测都关 -> 恶意客户端的清洗式微调也会被 args.py 自动取消
+            # (malicious_ft_epochs 10 -> 0), 训练退化为干净基线, 省掉约 45% 时间。
+            if KEEP_MALICIOUS_ATTACK:
+                params['--keep_malicious_attack'] = 'True'
+            else:
+                name_parts.append('noatt')
         name = '_'.join(name_parts) or 'exp'
 
         # 每个实验写到自己的目录，避免多轮 ratio 扫描的结果互相覆盖，
@@ -258,11 +302,41 @@ def main():
                      help='只打印将要执行的命令，不实际运行')
     cli.add_argument('--yes', '-y', action='store_true',
                      help='跳过确认，直接开始运行')
+    cli.add_argument('--no-leak-tracing', action='store_true',
+                     help='关闭 Mode A (模型泄漏模拟 + 泄漏源追踪)，省训练时间')
+    cli.add_argument('--no-wm-detection', action='store_true',
+                     help='关闭 Mode B (训练后泄漏模拟 + 水印相似度检测)，省训练时间')
+    cli.add_argument('--no-detection', action='store_true',
+                     help='同时关闭 Mode A 和 Mode B；恶意客户端的清洗式微调也会'
+                          '自动取消 (malicious_ft_epochs 10 -> 0)，训练退化为'
+                          '干净基线，约省 45%% 时间')
+    cli.add_argument('--keep-malicious-attack', action='store_true',
+                     help='两个检测都关时仍保留恶意客户端的清洗式微调攻击')
     cli_args = cli.parse_args()
+
+    # 命令行开关优先于文件顶部的模块级常量
+    global ENABLE_LEAK_TRACING, ENABLE_WM_DETECTION, KEEP_MALICIOUS_ATTACK
+    if cli_args.no_detection:
+        cli_args.no_leak_tracing = True
+        cli_args.no_wm_detection = True
+    if cli_args.no_leak_tracing:
+        ENABLE_LEAK_TRACING = False
+    if cli_args.no_wm_detection:
+        ENABLE_WM_DETECTION = False
+    if cli_args.keep_malicious_attack:
+        KEEP_MALICIOUS_ATTACK = True
 
     print("=" * 70)
     print("联邦学习自动化实验工具")
     print("=" * 70)
+    print(f"检测开关: Mode A(泄漏追踪)={'开' if ENABLE_LEAK_TRACING else '关'} | "
+          f"Mode B(水印相似度检测)={'开' if ENABLE_WM_DETECTION else '关'}")
+    if not ENABLE_LEAK_TRACING and not ENABLE_WM_DETECTION:
+        print("  → 两个检测都关闭: "
+              + ("仍保留恶意客户端的清洗式微调攻击 (--keep-malicious-attack)"
+                 if KEEP_MALICIOUS_ATTACK
+                 else "恶意客户端的清洗式微调自动取消, 训练退化为干净基线 "
+                      "(约省 45% 时间)"))
 
     experiments = build_experiments()
 

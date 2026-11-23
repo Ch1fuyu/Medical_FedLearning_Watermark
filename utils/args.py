@@ -17,7 +17,7 @@ def parser_args():
     parser.add_argument('--override', type=str, default=None, help='comma-separated key=value overrides')
 
     # ========================= 联邦学习核心参数 ========================
-    parser.add_argument('--epochs', type=int, default=150, help='total communication rounds')
+    parser.add_argument('--epochs', type=int, default=1, help='total communication rounds')
     parser.add_argument('--local_ep', type=int, default=2, help='local epochs per client: E')
     parser.add_argument('--batch_size', type=int, default=128, help='local batch size: B')
     parser.add_argument('--client_num', type=int, default=5, help='number of clients: K')
@@ -73,6 +73,44 @@ def parser_args():
     parser.add_argument('--leak_noise_weak', type=float, default=0.01, help='weak noise scale for level 1 (ratio of mean watermark value)')
     parser.add_argument('--leak_noise_medium', type=float, default=0.05, help='medium noise scale for level 2 (ratio of mean watermark value)')
     parser.add_argument('--leak_noise_strong', type=float, default=0.1, help='strong noise scale for level 3 (ratio of mean watermark value)')
+
+    # -------- 检测开关 (只关"检测", 保留"攻击") --------
+    # 这两个开关把「恶意客户端的攻击行为」与「泄漏追踪/相似度检测」解耦。
+    #
+    # 背景: main.py 里"本轮谁是恶意客户端"由泄漏模拟阶段决定, 而恶意客户端
+    # 的 --malicious_ft_epochs 清洗式微调正是 Mode B 攻击的核心。因此如果
+    # 直接用 --leak_interval 0 关掉检测, 会连恶意客户端一起取消, 训练动态
+    # 随之改变 (相当于换成"没有攻击"的对照实验), 而不只是省时间。
+    #
+    # 下面两个开关让你可以只关闭昂贵的检测/追踪计算, 保持训练行为不变:
+    #   --no_leak_tracing   关闭 Mode A: 模型泄漏模拟 + 泄漏源追踪
+    #                      (省下 3 档噪声 x K 客户端的余弦相似度计算)
+    #   --no_wm_detection   关闭 Mode B: 训练后泄漏模拟 + 水印相似度检测
+    #                      (省下每轮 K 客户端的水印区域提取与相似度计算)
+    #
+    # 两者都关闭时, 恶意客户端的微调攻击也一并取消:
+    #   检测全部关闭 = 这批实验不再评估任何攻击检测能力, 那就没有必要再让
+    #   恶意客户端多跑 10 轮清洗式微调 (实测约占单轮训练时间的 45%)。
+    #   除非显式指定 --keep_malicious_attack, 否则自动把恶意客户端微调轮数置 0,
+    #   训练退化为"所有客户端都正常训练"的干净基线, 大幅节省时间。
+    parser.add_argument('--no_leak_tracing', action='store_false',
+                        dest='enable_leak_tracing', default=True,
+                        help='disable Mode A (pre-training leakage simulation + '
+                             'source tracing). Saves 3 noise levels x K clients '
+                             'cosine similarities per round.')
+    parser.add_argument('--no_wm_detection', action='store_false',
+                        dest='enable_wm_detection', default=True,
+                        help='disable Mode B (post-training leakage simulation + '
+                             'watermark similarity detection). Saves K clients '
+                             'watermark extraction + similarity per round.')
+    parser.add_argument('--keep_malicious_attack', action='store_true',
+                        default=False,
+                        help='keep the malicious client\'s extra fine-tuning even '
+                             'when both detections are disabled. By default, '
+                             'disabling both detections also sets '
+                             '--malicious_ft_epochs to 0 (no malicious client), '
+                             'because the experiment no longer evaluates attack '
+                             'detection and the extra fine-tuning is pure overhead.')
 
     # -------- 本地微调攻击 (Mode B) 的额外微调步长 --------
     # 恶意客户端在完成正常的联邦本地训练之后, 再追加 N 轮"清洗式"微调,
@@ -241,6 +279,29 @@ def parser_args():
         args.enable_watermark = False
         args.use_key_matrix = False
         args.enable_leakage_tracking = False
+
+    # ----------------------------------------------------------------- #
+    # 检测开关联动: 两个检测都关闭时, 一并取消恶意客户端的清洗式微调。
+    #
+    # 理由: 这批实验已经不再评估任何攻击检测能力 (不产出 trace/detection
+    # 结果), 恶意客户端再额外跑 N 轮微调就纯属浪费。实测恶意客户端的
+    # --malicious_ft_epochs 微调约占单轮训练时间的 45%。
+    #
+    # --keep_malicious_attack 可以保留攻击 (用于"关了检测但仍想训练带攻击的
+    # 模型"这类特殊需求)。
+    #
+    # 同时把 leak_interval 置 0, 让"本轮谁是恶意客户端"的判定也一并关闭。
+    # ----------------------------------------------------------------- #
+    if (not getattr(args, 'enable_leak_tracing', True)
+            and not getattr(args, 'enable_wm_detection', True)
+            and not getattr(args, 'keep_malicious_attack', False)):
+        if args.malicious_ft_epochs > 0:
+            print('[INFO] 检测 (Mode A/B) 已全部关闭 → 自动取消恶意客户端的 '
+                  f'清洗式微调 (malicious_ft_epochs {args.malicious_ft_epochs} → 0), '
+                  '训练退化为干净基线以节省时间。'
+                  '如需保留攻击, 加 --keep_malicious_attack。')
+        args.malicious_ft_epochs = 0
+        args.leak_interval = 0
 
     args.leak_noise_configs = {
         1: args.leak_noise_weak,

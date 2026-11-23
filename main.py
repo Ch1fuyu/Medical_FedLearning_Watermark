@@ -379,8 +379,11 @@ class FederatedLearningOnChestMNIST(Experiment):
             
             # ========== 第二步：下发前泄漏模拟 ==========
             # 只有启用泄漏源追踪时才执行泄漏模拟
+            # --no_leak_tracing 关闭 Mode A 的模拟+追踪, 但不影响恶意客户端
+            # 的微调攻击 (那由第四步半的恶意客户端选取决定)。
             leak_info = None
-            if getattr(self.args, 'enable_source_tracing', True):
+            if (getattr(self.args, 'enable_source_tracing', True)
+                    and getattr(self.args, 'enable_leak_tracing', True)):
                 leak_info = self._simulate_pre_training_leakage(epoch, idxs_users)
 
             # ========== 第三步：模型泄漏追踪 ==========
@@ -503,7 +506,11 @@ class FederatedLearningOnChestMNIST(Experiment):
                 del local_w, local_loss, local_acc
             
             # ========== 第四步半：训练后泄露模拟 + 水印偏差检测（每leak_interval轮执行一次） ==========
-            if self.args.leak_interval > 0 and (epoch + 1) % self.args.leak_interval == 0:
+            # --no_wm_detection 关闭 Mode B 的模拟+检测, 但不影响恶意客户端的
+            # 微调攻击 (恶意客户端在本步之前已确定, 见 local_update 调用处)。
+            if (self.args.leak_interval > 0
+                    and (epoch + 1) % self.args.leak_interval == 0
+                    and getattr(self.args, 'enable_wm_detection', True)):
                 # 首先模拟训练后的泄露（从local_ws中获取训练后的模型）
                 post_train_leak_info = self._simulate_post_training_leakage(
                     epoch, idxs_users, local_ws
