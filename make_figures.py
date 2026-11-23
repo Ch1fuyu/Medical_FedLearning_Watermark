@@ -15,6 +15,8 @@
     save/aggregate/*.csv
                 ↓  2) utils.plot_paper_figures  (出图)
     save/figures/fig1~fig5.png
+                ↓  3) utils.export_plot_data  (导出作图数据 Excel)
+    save/figures/plot_data_excel.xlsx
 
 常用参数:
     --datasets chestmnist          只画指定数据集 (默认: 全部)
@@ -22,6 +24,8 @@
     --client-nums 5,10,20          只画指定客户端数 (默认: 全部)
     --top-n 6                      每个目录只取最新 6 个结果文件 (默认: 0 = 全部)
     --out-dir save/figures         图片输出目录 (默认: save/figures)
+    --excel-file save/figures/plot_data_excel.xlsx   作图数据 Excel 路径
+    --no-excel                     不导出 Excel
 
 示例:
     # 只画 ChestMNIST 的 6 个实验 (AlexNet/ResNet x K=5/10/20)
@@ -114,10 +118,15 @@ def main(argv=None):
                              '(默认每个配置只保留最新一次)')
     parser.add_argument('--skip-aggregate', action='store_true',
                         help='跳过整合步骤, 直接用已有 save/aggregate 的 CSV 画图')
+    parser.add_argument('--excel-file', default='',
+                        help='作图数据 Excel 输出路径 '
+                             '(默认 <out-dir>/plot_data_excel.xlsx)')
+    parser.add_argument('--no-excel', action='store_true',
+                        help='不导出作图数据 Excel')
     args = parser.parse_args(argv)
 
     print('=' * 70)
-    print('  论文图表一键生成 (Figure 1~5)')
+    print('  论文图表一键生成 (Figure 1~5 + 作图数据 Excel)')
     print('=' * 70)
 
     # ----------------------------------------------------------------- #
@@ -139,7 +148,7 @@ def main(argv=None):
         # 1) 整合
         # ------------------------------------------------------------- #
         print('\n' + '-' * 70)
-        print('[STEP 1/2] 整合实验结果 (utils.aggregate_results)')
+        print('[STEP 1/3] 整合实验结果 (utils.aggregate_results)')
         print('-' * 70)
 
         from utils import aggregate_results as agg
@@ -156,13 +165,13 @@ def main(argv=None):
             verbose=True,
         )
     else:
-        print('\n[STEP 1/2] 跳过整合 (--skip-aggregate), 使用已有 CSV')
+        print('\n[STEP 1/3] 跳过整合 (--skip-aggregate), 使用已有 CSV')
 
     # ----------------------------------------------------------------- #
     # 2) 出图
     # ----------------------------------------------------------------- #
     print('\n' + '-' * 70)
-    print('[STEP 2/2] 生成论文图表 (utils.plot_paper_figures)')
+    print('[STEP 2/3] 生成论文图表 (utils.plot_paper_figures)')
     print('-' * 70)
 
     from utils import plot_paper_figures as plot
@@ -177,7 +186,28 @@ def main(argv=None):
         return rc
 
     # ----------------------------------------------------------------- #
-    # 3) 汇总
+    # 3) 导出作图数据 Excel
+    # ----------------------------------------------------------------- #
+    if args.no_excel:
+        print('\n[STEP 3/3] 跳过 Excel 导出 (--no-excel)')
+    else:
+        print('\n' + '-' * 70)
+        print('[STEP 3/3] 导出作图数据 Excel (utils.export_plot_data)')
+        print('-' * 70)
+
+        from utils import export_plot_data as exp
+
+        excel_file = args.excel_file or os.path.join(args.out_dir,
+                                                     'plot_data_excel.xlsx')
+        rc = exp.main([
+            '--data-dir', args.agg_dir,
+            '--out-file', excel_file,
+        ])
+        if rc not in (0, None):
+            print(f'[WARN] Excel 导出失败, 返回码 {rc} (不影响已生成的图片)')
+
+    # ----------------------------------------------------------------- #
+    # 4) 汇总
     # ----------------------------------------------------------------- #
     print('\n' + '=' * 70)
     print('  [OK] 全部完成! 图片已输出到:')
