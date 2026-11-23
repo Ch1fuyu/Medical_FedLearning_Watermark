@@ -51,11 +51,32 @@ watermark_grad_target_ratio 遍历
     save/excel/sweep/<实验名>/metrics_<model>_<dataset>_<时间戳>.xlsx
     logs/sweep_<实验名>.logs
 
-其中 ``<实验名>`` 形如 ``ratio_off_cifar10_alexnet_5clients``
-（``ratio_off`` 表示 ratio=0，即完全关闭梯度缩放）。
+其中 ``<实验名>`` 形如 ``ratio_off_cifar10_alexnet_5clients_rob``
+（``ratio_off`` 表示 ratio=0，即完全关闭梯度缩放；``rob`` 表示鲁棒性场景）。
 
-（Excel 文件名本身只含 model/dataset/时间戳，**不含 ratio**，
+（Excel 文件名本身只含 model/dataset/时间戳，**不含 ratio 与场景**，
 所以必须靠独立目录来区分。）
+
+实验场景
+--------
+整个项目只有两种实验场景，由 ``EXPERIMENT_MODE`` 单一开关切换：
+
+    EXPERIMENT_MODE = 'robustness'   (默认, 目录后缀 rob)
+        恶意攻击 + 泄漏追踪 + 水印相似度检测 全部开启。
+        回答 "ratio 对水印**抗攻击能力**的影响"。
+
+    EXPERIMENT_MODE = 'fidelity'     (目录后缀 fid)
+        无恶意攻击 (malicious_ft_epochs=0)，追踪与检测同时关闭。
+        回答 "ratio 对水印**保真度**的影响"。
+
+恶意客户端的存在意义就是被检测，"攻击在但没人检测"是逻辑上不成立的
+中间态，因此不提供半开组合。
+
+**重要**：恶意客户端的模型会进入 FedAvg 聚合，所以两个场景本质上是
+**不同的实验**（实测 ``wm_cos_to_auth`` 0.896 vs 0.665），结果不能混用。
+
+命令行也可以临时切换：
+    python utils/run_sweep.py --mode fidelity
 """
 
 import argparse
@@ -83,32 +104,30 @@ BASE_CONFIG = {
     '--lr': '0.001',
 }
 
-# ---- 检测开关 (省训练时间用) ----
-# 关闭检测 = 这批实验不再评估任何攻击检测能力, 因此恶意客户端的
-# --malicious_ft_epochs 清洗式微调也没有意义了, 会被自动置 0。
+# ---- 实验场景开关 (以恶意攻击为主开关) ----
+# 整个项目只有两种实验场景, 没有中间态:
+#
+#   场景① 鲁棒性 (robustness)  EXPERIMENT_MODE = 'robustness'
+#          恶意攻击开 + 追踪检测全开
+#          回答 "ratio 对水印抗攻击能力的影响"
+#
+#   场景② 保真度 (fidelity)    EXPERIMENT_MODE = 'fidelity'
+#          无恶意攻击 + 追踪检测全关
+#          回答 "ratio 对水印保真度本身的影响"
+#
+# 恶意客户端的存在意义就是被检测 —— "攻击在但没人检测"是逻辑上不成立的
+# 中间态, 所以这里只用一个主开关切换场景, 不提供半开组合。
+#
 # 实测 (chestmnist / alexnet / K=5, 单轮):
-#   检测全开 + 攻击开启 : 约 91 秒/轮
-#   检测全开 + 无攻击   : 约 50 秒/轮
-#   -> 恶意客户端那 10 轮微调吃掉了约 45% 的训练时间
+#   场景① 攻击+检测全开 : 约 91 秒/轮
+#   场景② 无攻击       : 约 50 秒/轮
+#   -> 恶意客户端那 10 轮清洗式微调吃掉约 45% 的训练时间
 #
-#   ENABLE_LEAK_TRACING = False  ->  关 Mode A: 模型泄漏模拟 + 泄漏源追踪
-#   ENABLE_WM_DETECTION = False  ->  关 Mode B: 训练后泄漏模拟 + 水印相似度检测
+# 重要: 恶意客户端的模型会进入 FedAvg 聚合, 因此两个场景本质上
+# 是**不同的实验** (实测 wm_cos_to_auth 0.896 vs 0.665), 结果不能混用。
 #
-# 两个都关 (KEEP_MALICIOUS_ATTACK = False) 时:
-#   恶意客户端的微调自动取消, 训练退化为"所有客户端正常训练"的干净基线。
-#
-# 若只想关其中一种检测、但仍要保留恶意攻击, 把另一个保持 True 即可
-# (例如 ENABLE_LEAK_TRACING=False, ENABLE_WM_DETECTION=True:
-#  保留 Mode B 攻击与检测, 只关掉 Mode A 的追踪)。
-#
-# 注意: 用 --leak_interval 0 关检测会**连恶意客户端一起取消**, 与本开关
-# 语义相近但走的是另一条代码路径, 请勿混用。
-ENABLE_LEAK_TRACING = False   # Mode A: 泄漏模拟 + 追踪
-ENABLE_WM_DETECTION = False   # Mode B: 训练后泄漏 + 水印相似度检测
-
-# 两个检测都关时, 是否仍保留恶意客户端的清洗式微调攻击。
-# 默认 False (省时间); 置 True 等价于命令行加 --keep_malicious_attack。
-KEEP_MALICIOUS_ATTACK = False
+# 实验目录名会带上场景标签 (rob / fid), 避免两批结果混在一起。
+EXPERIMENT_MODE = 'robustness'   # 'robustness' (场景①) 或 'fidelity' (场景②)
 
 # ---- 遍历维度: 水印梯度比例 × 数据集 × 模型 × 客户端数量 ----
 # 注意: BASE_CONFIG 里不再写 '--watermark_grad_target_ratio'，
@@ -120,11 +139,11 @@ KEEP_MALICIOUS_ATTACK = False
 #   '0.3' -> 默认值
 #   '0.5' -> 弱压制
 #   '0.8' -> 极弱压制（几乎只压制超出部分）
-GRAD_TARGET_RATIOS = ['0', '0.1', '0.3', '0.5', '0.7']
+GRAD_TARGET_RATIOS = ['0']
 
 DATASETS = ['chestmnist']
 MODELS = ['alexnet']
-CLIENT_NUMS = ['5', '10', '20']
+CLIENT_NUMS = [ '20']
 
 
 def _ratio_tag(ratio: str) -> str:
@@ -176,23 +195,15 @@ def build_experiments():
 
         name = '_'.join(name_parts) or 'exp'
 
-        # 检测开关: 关闭时在命令行加上对应的 --no_xxx 标志。
-        # 注意这几个是 argparse 的 store_false 开关, **不接值**,
-        # build_command 会识别 FLAG_ARGS 并只输出参数名本身。
-        # 目录名带上 nolt / nodet / noatt 后缀, 避免与"全开检测"的实验结果混在一起。
-        if not ENABLE_LEAK_TRACING:
-            params['--no_leak_tracing'] = True
-            name_parts.append('nolt')
-        if not ENABLE_WM_DETECTION:
-            params['--no_wm_detection'] = True
-            name_parts.append('nodet')
-        if not ENABLE_LEAK_TRACING and not ENABLE_WM_DETECTION:
-            # 两个检测都关 -> 恶意客户端的清洗式微调也会被 args.py 自动取消
-            # (malicious_ft_epochs 10 -> 0), 训练退化为干净基线, 省掉约 45% 时间。
-            if KEEP_MALICIOUS_ATTACK:
-                params['--keep_malicious_attack'] = True
-            else:
-                name_parts.append('noatt')
+        # 场景切换: 单一主开关。
+        #   'robustness' -> 攻击+检测全开 (默认)
+        #   'fidelity'   -> --no_malicious_attack, 攻击与检测一起取消
+        # 目录名带上场景标签 (rob / fid), 避免两批结果混在一起。
+        if EXPERIMENT_MODE == 'fidelity':
+            params['--no_malicious_attack'] = True
+            name_parts.append('fid')
+        else:
+            name_parts.append('rob')
         name = '_'.join(name_parts) or 'exp'
 
         # 每个实验写到自己的目录，避免多轮 ratio 扫描的结果互相覆盖，
@@ -214,9 +225,7 @@ def build_experiments():
 #: **不接值**。构建命令行时必须只输出参数名本身, 否则 argparse 会把
 #: 后面的 "True" 当成多余的位置参数而报 unrecognized arguments。
 FLAG_ARGS = {
-    '--no_leak_tracing',
-    '--no_wm_detection',
-    '--keep_malicious_attack',
+    '--no_malicious_attack',
 }
 
 
@@ -318,41 +327,28 @@ def main():
                      help='只打印将要执行的命令，不实际运行')
     cli.add_argument('--yes', '-y', action='store_true',
                      help='跳过确认，直接开始运行')
-    cli.add_argument('--no-leak-tracing', action='store_true',
-                     help='关闭 Mode A (模型泄漏模拟 + 泄漏源追踪)，省训练时间')
-    cli.add_argument('--no-wm-detection', action='store_true',
-                     help='关闭 Mode B (训练后泄漏模拟 + 水印相似度检测)，省训练时间')
-    cli.add_argument('--no-detection', action='store_true',
-                     help='同时关闭 Mode A 和 Mode B；恶意客户端的清洗式微调也会'
-                          '自动取消 (malicious_ft_epochs 10 -> 0)，训练退化为'
-                          '干净基线，约省 45%% 时间')
-    cli.add_argument('--keep-malicious-attack', action='store_true',
-                     help='两个检测都关时仍保留恶意客户端的清洗式微调攻击')
+    cli.add_argument('--mode', type=str, default=None,
+                     choices=['robustness', 'fidelity'],
+                     help='实验场景: robustness (默认, 攻击+检测全开, '
+                          '评估 ratio 对抗攻击能力的影响) | '
+                          'fidelity (无恶意攻击, 检测全关, '
+                          '评估 ratio 对水印保真度的影响)')
     cli_args = cli.parse_args()
 
     # 命令行开关优先于文件顶部的模块级常量
-    global ENABLE_LEAK_TRACING, ENABLE_WM_DETECTION, KEEP_MALICIOUS_ATTACK
-    if cli_args.no_detection:
-        cli_args.no_leak_tracing = True
-        cli_args.no_wm_detection = True
-    if cli_args.no_leak_tracing:
-        ENABLE_LEAK_TRACING = False
-    if cli_args.no_wm_detection:
-        ENABLE_WM_DETECTION = False
-    if cli_args.keep_malicious_attack:
-        KEEP_MALICIOUS_ATTACK = True
+    global EXPERIMENT_MODE
+    if cli_args.mode:
+        EXPERIMENT_MODE = cli_args.mode
 
     print("=" * 70)
     print("联邦学习自动化实验工具")
     print("=" * 70)
-    print(f"检测开关: Mode A(泄漏追踪)={'开' if ENABLE_LEAK_TRACING else '关'} | "
-          f"Mode B(水印相似度检测)={'开' if ENABLE_WM_DETECTION else '关'}")
-    if not ENABLE_LEAK_TRACING and not ENABLE_WM_DETECTION:
-        print("  → 两个检测都关闭: "
-              + ("仍保留恶意客户端的清洗式微调攻击 (--keep-malicious-attack)"
-                 if KEEP_MALICIOUS_ATTACK
-                 else "恶意客户端的清洗式微调自动取消, 训练退化为干净基线 "
-                      "(约省 45% 时间)"))
+    if EXPERIMENT_MODE == 'fidelity':
+        print("实验场景: ② 保真度 (fidelity) — 无恶意攻击, 追踪与检测全关")
+        print("          评估 'ratio 对水印保真度的影响'")
+    else:
+        print("实验场景: ① 鲁棒性 (robustness) — 恶意攻击 + 追踪检测全开")
+        print("          评估 'ratio 对水印抗攻击能力的影响'")
 
     experiments = build_experiments()
 
@@ -370,7 +366,11 @@ def main():
         params = {k: v for k, v in exp.items() if k != 'name'}
         print(f"  {i}. [{exp_name}]")
         for k, v in params.items():
-            print(f"       {k} {v}")
+            if k in FLAG_ARGS:
+                # 布尔开关不接值, 展示时也不带 "True", 免得误以为要传值
+                print(f"       {k}")
+            else:
+                print(f"       {k} {v}")
     print("-" * 50)
     print(f"其他参数将使用 utils/args.py 的默认值")
     print("-" * 50)
