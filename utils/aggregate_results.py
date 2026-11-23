@@ -321,10 +321,20 @@ def pair_files(trace_files, detection_files, trace_parsed, det_parsed):
     - 基础键 (model, dataset, client_num): 兼容历史文件 (老 trace JSON 没有
       experiment_info, 拿不到攻击强度)。
 
-    每个 trace 依次尝试这两个键, 取"同键中时间最接近且尚未被占用"的
-    detection。注意"尚未被占用"是硬性条件 —— 同一个基础键下可能有多份
-    detection (历史重复实验), 必须逐个尝试, 不能因为精确键的桶被占满
-    就直接判定配不上。
+    每个 trace 的配对策略:
+    - trace **自己带** experiment_info (拿得到攻击强度) 时: 先在精确键桶
+      (model, dataset, K, ft) 里找时间最接近的 detection; 找不到再回退到
+      基础键桶。
+    - trace **不带** experiment_info (历史文件) 时: 直接在基础键桶
+      (model, dataset, K) 里找时间最接近的 detection。
+
+    为什么要区分: 历史 trace 拿不到攻击强度, 它的精确键是 ft=None, 而
+    ft=None 的 detection 桶里装的都是更早的历史实验。如果先试精确键, 会
+    把 2026-11 的 trace 配到 2026-10 的 detection 上 (差三个月), 而同一次
+    实验的 detection 其实就在基础键桶里、时间戳完全一致。
+
+    注意"尚未被占用"是硬性条件 —— 同一个基础键下可能有多份 detection
+    (历史重复实验), 必须逐个比较时间差, 不能只取桶里最新那个。
 
     返回 (pairs, unmatched_trace, unmatched_detection)
     """
@@ -345,7 +355,7 @@ def pair_files(trace_files, detection_files, trace_parsed, det_parsed):
     used_det = set()
 
     def _pick(bucket):
-        """在桶里挑时间最接近且未被占用的 detection"""
+        """在桶里挑时间最接近且尚未被占用的 detection"""
         best = None
         for dm, dp in bucket:
             if dm['path'] in used_det:
@@ -359,9 +369,13 @@ def pair_files(trace_files, detection_files, trace_parsed, det_parsed):
         parsed = trace_parsed.get(meta['path'])
         if parsed is None:
             continue
-        # 先试精确键 (含攻击强度), 再试基础键 (兼容历史文件)
-        best = _pick(det_groups.get(_pair_key(parsed)) or [])
-        if best is None:
+        if parsed.get('malicious_ft_epochs') is not None:
+            # 新文件: 先精确键 (含攻击强度), 再回退基础键
+            best = _pick(det_groups.get(_pair_key(parsed)) or [])
+            if best is None:
+                best = _pick(det_base_groups.get(_base_key(parsed)) or [])
+        else:
+            # 历史文件: 直接用基础键, 按时间戳就近匹配
             best = _pick(det_base_groups.get(_base_key(parsed)) or [])
         if best is None:
             unmatched_trace.append((meta, parsed))
