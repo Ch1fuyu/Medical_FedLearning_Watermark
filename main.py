@@ -887,6 +887,16 @@ class FederatedLearningOnChestMNIST(Experiment):
 
                 with open(trace_log_path, 'w', encoding='utf-8') as f:
                     json.dump({
+                        'experiment_info': {
+                            'model': self.model_name,
+                            'dataset': self.dataset,
+                            'client_num': self.client_num,
+                            'epochs': self.epochs,
+                            'leak_interval': getattr(self.args, 'leak_interval', 0),
+                            # 本地微调攻击 (Mode B) 的配置, 便于按攻击强度区分实验
+                            'local_ep': self.local_ep,
+                            'malicious_ft_epochs': self.malicious_ft_epochs,
+                        },
                         'total_leakages': int(len(self.trace_results)),
                         'overall_correct': int(correct_count),
                         'overall_accuracy': float(accuracy),

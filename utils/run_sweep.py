@@ -54,6 +54,9 @@ watermark_grad_target_ratio 遍历
 其中 ``<实验名>`` 形如 ``ratio_off_cifar10_alexnet_5clients_rob``
 （``ratio_off`` 表示 ratio=0，即完全关闭梯度缩放；``rob`` 表示鲁棒性场景）。
 
+扫描恶意客户端微调轮数时还会加上 ``ft<N>`` 标签，例如
+``ratio_off_chestmnist_alexnet_20clients_ft10_rob``。
+
 （Excel 文件名本身只含 model/dataset/时间戳，**不含 ratio 与场景**，
 所以必须靠独立目录来区分。）
 
@@ -145,6 +148,26 @@ DATASETS = ['chestmnist']
 MODELS = ['alexnet']
 CLIENT_NUMS = [ '20']
 
+# ---- 遍历维度: 恶意客户端本地微调轮数 (Mode B 攻击强度) ----
+#
+# MALICIOUS_FT_EPOCHS 控制恶意客户端的本地微调轮数 (--malicious_ft_epochs),
+# 也就是 Mode B 攻击的**强度**。恶意客户端每多微调一轮, 下发模型里写入的
+# 权威水印就被冲淡得更多, 水印偏差越大, 检测越容易 —— 所以这一维扫的是
+# "攻击强度 ↔ 检测难度" 的关系。
+#
+# 语义 (见 main.py 第四步):
+#   恶意客户端用 client_local_ep = malicious_ft_epochs 替换联邦本地步长,
+#   且跳过水印梯度缩放 (skip_gradient_scaling=True)、不执行参数恢复。
+#   诚实客户端始终用 --local_ep, **不受本维度影响**, 保证基线可比。
+#
+# 取值 0 的含义: 恶意客户端不做任何额外微调, 只保留"跳过梯度缩放 +
+# 不写回权威水印"这一攻击特性 —— 即攻击强度为 0 的对照点。
+# (注意: 这与 --no_malicious_attack 不同, 后者会连泄漏模拟和检测一起关掉,
+#  变成场景②保真度模式; 本维度下 ft=0 仍然是场景①, 检测照常运行。)
+#
+# 设为 None 表示不遍历该维度 (沿用 args.py 的默认值 10)。
+MALICIOUS_FT_EPOCHS = [0, 10, 20, 30, 40, 50]
+
 
 def _ratio_tag(ratio: str) -> str:
     """把 ratio 转成适合放进目录名/文件名的短标签。
@@ -173,10 +196,11 @@ def build_experiments():
     datasets = _expand(DATASETS, [None])
     models = _expand(MODELS, [None])
     client_nums = _expand(CLIENT_NUMS, [None])
+    ft_epochs = _expand(MALICIOUS_FT_EPOCHS, [None])
 
     experiments = []
-    for ratio, ds, model, cn in itertools.product(
-            ratios, datasets, models, client_nums):
+    for ratio, ds, model, cn, ft in itertools.product(
+            ratios, datasets, models, client_nums, ft_epochs):
         name_parts = []
         params = {}
 
@@ -192,6 +216,9 @@ def build_experiments():
         if cn is not None:
             params['--client_num'] = str(cn)
             name_parts.append(f'{cn}clients')
+        if ft is not None:
+            params['--malicious_ft_epochs'] = str(ft)
+            name_parts.append(f'ft{ft}')
 
         name = '_'.join(name_parts) or 'exp'
 

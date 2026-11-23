@@ -33,7 +33,7 @@
 
 用法
 ----
-    python -m utils.aggregate_results                 # 默认取最新 18 个文件
+    python -m utils.aggregate_results                 # 全部文件 (去重后每个配置保留最新一次)
     python -m utils.aggregate_results --top-n 30      # 取最新 30 个
     python -m utils.aggregate_results --out-dir save/aggregate_v2
 """
@@ -64,6 +64,11 @@ DETECTION_PREFIX = 'watermark_deviation_detection_'
 
 NOISE_NAME_MAP = {1: 'weak', 2: 'medium', 3: 'strong'}
 NOISE_SCALE_MAP = {1: 0.01, 2: 0.05, 3: 0.10}
+
+#: 恶意客户端本地微调轮数的默认值 (与 utils/args.py 的 --malicious_ft_epochs
+#: 默认值一致)。历史结果文件里没有记录这个字段, 说明用的就是默认值,
+#: 去重时按默认值归一化, 避免同一配置被拆成两个桶。
+DEFAULT_FT_EPOCHS = 10
 
 TRACE_FILENAME_RE = re.compile(
     r'^trace_results_(?P<model>.+)_(?P<dataset>.+)_(?P<ts>\d{14})\.json$'
@@ -149,7 +154,18 @@ def list_detection_files(detection_dir):
 
 
 def infer_client_num(trace_data):
-    """从 similarity_rankings 长度推断客户端数量"""
+    """推断客户端数量。
+
+    优先用 experiment_info.client_num (显式记录, 最可靠);
+    没有时回退到"按 similarity_rankings 长度推断"这个旧启发式。
+    """
+    info = trace_data.get('experiment_info') or {}
+    cn = info.get('client_num')
+    if cn is not None:
+        try:
+            return int(cn)
+        except (TypeError, ValueError):
+            pass
     details = trace_data.get('details') or []
     for d in details:
         rankings = d.get('similarity_rankings') or []
@@ -166,6 +182,7 @@ def parse_trace_file(meta, data):
     """把一个 trace JSON 转成规范化 dict"""
     details = data.get('details') or []
     client_num = infer_client_num(data)
+    info = data.get('experiment_info') or {}
 
     rounds = []
     for det in details:
@@ -211,6 +228,8 @@ def parse_trace_file(meta, data):
         'model': meta['model'],
         'dataset': meta['dataset'],
         'client_num': client_num,
+        'local_ep': info.get('local_ep'),
+        'malicious_ft_epochs': info.get('malicious_ft_epochs'),
         'trace_file': meta['name'],
         'trace_path': meta['path'],
         'timestamp': meta['timestamp'].strftime('%Y-%m-%d %H:%M:%S'),
@@ -276,35 +295,57 @@ def parse_detection_file(meta, data):
 # 配对: 把 trace 与 detection 文件按 (model, dataset, client_num) 关联
 # --------------------------------------------------------------------------- #
 
+def _base_key(parsed):
+    """不含攻击强度的基础主键: (model, dataset, client_num)"""
+    return (parsed['model'], parsed['dataset'], parsed['client_num'])
+
+
+def _pair_key(parsed):
+    """含攻击强度的主键: (model, dataset, client_num, 攻击强度)。
+
+    攻击强度 (malicious_ft_epochs) 必须进键里 —— 攻击强度扫描跑出来的多个
+    实验 model/dataset/client_num 完全相同, 只靠时间戳就近配对有把 trace
+    和 detection 配错的风险 (尤其当多个实验紧挨着跑时)。
+    """
+    return _base_key(parsed) + (parsed.get('malicious_ft_epochs'),)
+
+
 def pair_files(trace_files, detection_files, trace_parsed, det_parsed):
     """
-    优先使用 (model, dataset, client_num) 做主键配对;
-    若 client_num 无法确定, 回退到 (model, dataset) + 时间戳最近。
+    配对 trace 与 detection 文件。
+
+    配对键分两级:
+    - 精确键 (model, dataset, client_num, 攻击强度): 新文件两边都带
+      experiment_info, 能精确对应。攻击强度扫描跑出来的多个实验只有攻击
+      强度不同, 必须靠这一级才不会配错。
+    - 基础键 (model, dataset, client_num): 兼容历史文件 (老 trace JSON 没有
+      experiment_info, 拿不到攻击强度)。
+
+    每个 trace 依次尝试这两个键, 取"同键中时间最接近且尚未被占用"的
+    detection。注意"尚未被占用"是硬性条件 —— 同一个基础键下可能有多份
+    detection (历史重复实验), 必须逐个尝试, 不能因为精确键的桶被占满
+    就直接判定配不上。
+
     返回 (pairs, unmatched_trace, unmatched_detection)
     """
     det_groups = defaultdict(list)
+    det_base_groups = defaultdict(list)
     for meta in detection_files:
         parsed = det_parsed.get(meta['path'])
         if parsed is None:
             continue
-        key = (parsed['model'], parsed['dataset'], parsed['client_num'])
-        det_groups[key].append((meta, parsed))
+        det_groups[_pair_key(parsed)].append((meta, parsed))
+        det_base_groups[_base_key(parsed)].append((meta, parsed))
     for lst in det_groups.values():
+        lst.sort(key=lambda x: x[0]['timestamp'], reverse=True)
+    for lst in det_base_groups.values():
         lst.sort(key=lambda x: x[0]['timestamp'], reverse=True)
 
     pairs, unmatched_trace = [], []
     used_det = set()
 
-    for meta in trace_files:
-        parsed = trace_parsed.get(meta['path'])
-        if parsed is None:
-            continue
-        key = (parsed['model'], parsed['dataset'], parsed['client_num'])
-        bucket = det_groups.get(key)
-        if not bucket:
-            unmatched_trace.append((meta, parsed))
-            continue
-        # 取同 key 中时间最接近且未被占用的 detection
+    def _pick(bucket):
+        """在桶里挑时间最接近且未被占用的 detection"""
         best = None
         for dm, dp in bucket:
             if dm['path'] in used_det:
@@ -312,6 +353,16 @@ def pair_files(trace_files, detection_files, trace_parsed, det_parsed):
             diff = abs((dm['timestamp'] - meta['timestamp']).total_seconds())
             if best is None or diff < best[0]:
                 best = (diff, dm, dp)
+        return best
+
+    for meta in trace_files:
+        parsed = trace_parsed.get(meta['path'])
+        if parsed is None:
+            continue
+        # 先试精确键 (含攻击强度), 再试基础键 (兼容历史文件)
+        best = _pick(det_groups.get(_pair_key(parsed)) or [])
+        if best is None:
+            best = _pick(det_base_groups.get(_base_key(parsed)) or [])
         if best is None:
             unmatched_trace.append((meta, parsed))
             continue
@@ -623,7 +674,7 @@ def build_pivot_tables(summary_df):
 
 def aggregate(trace_dir=DEFAULT_TRACE_DIR,
               detection_dir=DEFAULT_DETECTION_DIR,
-              top_n=18,
+              top_n=0,
               out_dir=DEFAULT_OUT_DIR,
               datasets=None,
               models=None,
@@ -635,7 +686,12 @@ def aggregate(trace_dir=DEFAULT_TRACE_DIR,
     datasets / models / client_nums: 可选过滤条件 (None = 不过滤)。
       - datasets / models 按文件名元信息过滤
       - client_nums 按解析后的实验元信息过滤
-    dedupe_latest: 同一 (model, dataset, client_num) 只保留时间戳最新的一个。
+    top_n: 每个目录取最新的 N 个文件 (0 = 全部)。默认不限流 —— 去重已经保证
+      同一配置只保留最新一次, 再限流反而会把"攻击强度扫描"这类同一配置的
+      多份结果截断掉。
+    dedupe_latest: 同一 (model, dataset, client_num, 攻击强度) 只保留时间戳
+      最新的一个。攻击强度 (malicious_ft_epochs) 必须进键里, 否则强度扫描的
+      多个实验会被折叠成一个。
     过滤与去重在"取最新 N 个"之前完成, 因此 top_n 与过滤条件可以组合使用。
     """
     trace_files = list_trace_files(trace_dir)
@@ -684,21 +740,36 @@ def aggregate(trace_dir=DEFAULT_TRACE_DIR,
     pairs, unmatched_trace, unmatched_detection = pair_files(
         trace_files, det_files, trace_parsed, det_parsed)
 
-    # ---- 去重: 同一 (model, dataset, client_num) 只保留时间戳最新的一个 ----
-    # 同一个实验往往被重复跑过多次 (不同时间戳), 若不���重, summary 表里会出现
+    # ---- 去重: 同一 (model, dataset, client_num, 攻击强度) 只保留时间戳最新的一个 ----
+    # 同一个实验往往被重复跑过多次 (不同时间戳), 若不去重, summary 表里会出现
     # 同一个配置的多行, 画图时 x 轴标签重复。
+    #
+    # 注意: 去重键里必须带上 malicious_ft_epochs (恶意客户端本地微调轮数)。
+    # 攻击强度扫描 (ft=0/10/20/30/40/50) 跑出来的 6 个实验, 其 model/dataset/
+    # client_num 完全相同, 只有攻击强度不同 —— 若不带这个字段, 6 个实验会被
+    # 折叠成 1 个, 扫描结果全丢。
     if dedupe_latest and pairs:
         best = {}
         for p in pairs:
             cn = p['trace']['client_num'] or p['detection']['client_num']
-            key = (p['trace']['model'], p['trace']['dataset'], cn)
+            # 攻击强度归一化: 缺失的字段意味着"用的默认值"(DEFAULT_FT_EPOCHS=10)。
+            # 必须归一化, 否则同一配置会分裂成两个桶:
+            #   老 detection 文件 (无 ft 字段) 配老 trace -> ft=None
+            #   新 detection 文件 (ft=10)        配老 trace -> ft=10
+            # 两者其实是同一个配置, 不归一化就会在 summary 里出现重复行。
+            ft = p['trace'].get('malicious_ft_epochs')
+            if ft is None:
+                ft = p['detection'].get('malicious_ft_epochs')
+            if ft is None:
+                ft = DEFAULT_FT_EPOCHS
+            key = (p['trace']['model'], p['trace']['dataset'], cn, ft)
             ts = p['trace']['timestamp']
             if key not in best or ts > best[key][0]:
                 best[key] = (ts, p)
         n_before = len(pairs)
         pairs = [v[1] for v in best.values()]
         if verbose and n_before != len(pairs):
-            print(f'[INFO] 按 (model, dataset, K) 去重: {n_before} -> {len(pairs)} 组 '
+            print(f'[INFO] 按 (model, dataset, K, 攻击强度) 去重: {n_before} -> {len(pairs)} 组 '
                   f'(每个配置只保留最新一次)')
 
     if client_nums:
@@ -851,8 +922,10 @@ def main(argv=None):
                         help='trace 结果目录')
     parser.add_argument('--detection-dir', default=DEFAULT_DETECTION_DIR,
                         help='detection 结果目录')
-    parser.add_argument('--top-n', type=int, default=18,
-                        help='每个目录取最新的 N 个文件 (默认 18, 传 0 表示全部)')
+    parser.add_argument('--top-n', type=int, default=0,
+                        help='每个目录取最新的 N 个文件 (默认 0 = 全部)。'
+                             '去重已能保证同一配置只保留最新一次, 所以一般不用限流; '
+                             '限流会让"攻击强度扫描"这类同一配置的多份结果被截断')
     parser.add_argument('--out-dir', default=DEFAULT_OUT_DIR,
                         help='输出目录')
     parser.add_argument('--datasets', default='',
