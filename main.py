@@ -491,8 +491,8 @@ class FederatedLearningOnChestMNIST(Experiment):
                 #   - 攻击段不进聚合      -> FedAvg 的贡献与攻击强度无关
                 #   - 攻击段跑在 isolated_rng 里 -> 攻击消耗的随机数
                 #     (dataloader shuffle / dropout) 不泄漏到主任务轨迹
-                #   - 攻击段跑在 self.model 的**副本**上 -> 攻击不会就地
-                #     污染联邦段的输出
+                #   - 联邦段的贡献在攻击前已深拷贝 -> 攻击就地训练不会污染
+                #     已经算好的聚合贡献
                 #
                 # 因此不同的 malicious_ft_epochs 下, 联邦训练轨迹与最终
                 # 全局模型应当完全一致 —— 攻击强度只影响泄露模型的水印偏移。
