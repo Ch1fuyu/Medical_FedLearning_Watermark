@@ -20,6 +20,7 @@ from utils.dataset import get_data, DatasetSplit
 from utils.trainer_private import TrainerPrivate, TesterPrivate
 from utils.trainer_private_enhanced import TrainerPrivateEnhanced
 from utils.autoencoder_finetuner import AutoencoderFinetuner, finetune_autoencoder_encoder
+from utils.rng_utils import isolated_rng
 import pandas as pd
 
 set_seed()
@@ -156,6 +157,9 @@ class FederatedLearningOnChestMNIST(Experiment):
         self.all_detection_deviations = []  # [[deviation, ...], ...] 每轮一个列表
         # 用于记录当前轮次的恶意客户端（模拟泄漏）
         self.current_malicious_client = None  # int or None
+        # 恶意客户端"被泄露的模型" (攻击后的模型), 按 client_id 存放。
+        # 这些模型**不进入 FedAvg 聚合**, 只用于训练后泄漏模拟与水印偏差检测。
+        self._attacked_leak_models = {}  # {client_id: model_state_dict}
 
         # ========== 本地微调攻击 (Mode B) 配置 ==========
         # 恶意客户端在正常联邦本地训练时使用的微调轮数。
@@ -369,6 +373,9 @@ class FederatedLearningOnChestMNIST(Experiment):
             self.m = max(int(self.frac * self.client_num), 1)
             idxs_users = np.random.choice(range(self.client_num), self.m, replace=False)
 
+            # 清空上一轮缓存的"被泄露模型" (攻击后的模型)
+            self._attacked_leak_models.clear()
+
             logging.info('Epoch: %d / %d' % (epoch + 1, self.epochs))
             
             # ========== 第一步：下发前生成定制模型 ==========
@@ -470,20 +477,31 @@ class FederatedLearningOnChestMNIST(Experiment):
                 # 判断是否为恶意客户端
                 is_malicious = (idx == self.current_malicious_client)
 
-                # 两段式训练 (Mode B 攻击语义):
-                #   联邦段 local_ep 轮 —— 联邦学习的一部分。恶意客户端在这一段
-                #     与诚实客户端完全一致 (照常做水印梯度缩放, 照常写回权威水印)。
-                #   攻击段 malicious_ft_epochs 轮 —— 独立于联邦训练之外的额外
-                #     微调, 专门用来破坏水印 (不缩放梯度, 不写回权威水印)。
+                # 两段式训练 (Mode B 攻击语义), 两段**严格隔离**:
                 #
-                # 因此恶意客户端**不**影响诚实客户端的联邦训练步长,
-                # 也不顶掉自己的联邦那几轮 —— 是在联邦结果之上追加攻击。
-                # malicious_ft_epochs=0 时, 恶意客户端 ≡ 诚实客户端 (干净对照点)。
+                #   ① 联邦段 local_ep 轮 —— 联邦学习的一部分。恶意客户端在
+                #      这一段与诚实客户端**完全一致** (照常做水印梯度缩放,
+                #      照常写回权威水印)。它的产物进入 FedAvg 聚合。
+                #
+                #   ② 攻击段 malicious_ft_epochs 轮 —— 恶意客户端在联邦段
+                #      之后的额外微调, 专门用来冲淡水印。它的产物
+                #      **不进入 FedAvg 聚合**, 只作为"被泄露的那个模型"。
+                #
+                # 隔离要点 (这是"攻击不影响主任务训练"的实现基础):
+                #   - 攻击段不进聚合      -> FedAvg 的贡献与攻击强度无关
+                #   - 攻击段跑在 isolated_rng 里 -> 攻击消耗的随机数
+                #     (dataloader shuffle / dropout) 不泄漏到主任务轨迹
+                #   - 攻击段跑在 self.model 的**副本**上 -> 攻击不会就地
+                #     污染联邦段的输出
+                #
+                # 因此不同的 malicious_ft_epochs 下, 联邦训练轨迹与最终
+                # 全局模型应当完全一致 —— 攻击强度只影响泄露模型的水印偏移。
                 attack_epochs = self.malicious_ft_epochs if is_malicious else 0
                 if is_malicious and attack_epochs > 0:
                     logging.info(
                         f"[本地微调攻击] 客户端 {idx} 本轮: 联邦 {self.local_ep} 轮 "
-                        f"+ 攻击微调 {attack_epochs} 轮 | 攻击段不执行梯度缩放, 不执行参数恢复"
+                        f"+ 攻击微调 {attack_epochs} 轮 | 攻击段不执行梯度缩放, 不执行参数恢复, "
+                        f"不进入 FedAvg 聚合"
                     )
 
                 # 统一调用：始终传入 current_epoch/total_epochs；
@@ -495,17 +513,35 @@ class FederatedLearningOnChestMNIST(Experiment):
                     client_id=idx,
                     current_epoch=epoch,
                     total_epochs=self.epochs,
-                    # 攻击段的额外微调轮数 (0 = 不做攻击)
-                    attack_epochs=attack_epochs,
-                    # 攻击段跳过水印梯度缩放 (联邦段不受影响)
-                    skip_gradient_scaling=is_malicious,
-                    # 攻击段结束后不把权威水印写回模型 (即"不执行参数恢复")
-                    skip_watermark_restore=is_malicious
                 )
 
-                local_ws.append(copy.deepcopy(local_w))
+                # ---- 先快照联邦段的贡献 (FedAvg 用这个) ----
+                # 注意必须在攻击段**之前**做深拷贝: local_update 返回的
+                # state_dict 与 self.model 的参数共享同一块存储, 攻击段
+                # 就地训练会把它一起改掉。
+                fl_state = copy.deepcopy(local_w)
+
+                # ---- 攻击段: 在联邦段之上追加的额外微调 (仅恶意客户端) ----
+                # 隔离要点:
+                #   1) isolated_rng: 攻击消耗的随机数不泄漏到主任务轨迹
+                #   2) 就地训练 self.model, 但联邦段的贡献已快照 -> 不污染聚合
+                #   3) 结果不进 local_ws: 不影响 FedAvg
+                attacked_w = None
+                if is_malicious and attack_epochs > 0:
+                    attacked_w = self._run_malicious_attack(
+                        client_idx=idx,
+                        dataloader=local_train_loader[idx],
+                        attack_epochs=attack_epochs,
+                        current_epoch=epoch,
+                    )
+
+                local_ws.append(fl_state)
                 local_losses.append(local_loss)
-                
+
+                # 恶意客户端"被泄露的模型" = 攻击后的模型 (没有攻击则就是联邦段结果)
+                if is_malicious and attacked_w is not None:
+                    self._attacked_leak_models[idx] = attacked_w
+
                 # 清理临时变量，释放内存
                 del local_w, local_loss, local_acc
             
@@ -1723,6 +1759,50 @@ class FederatedLearningOnChestMNIST(Experiment):
 
         return leak_info
 
+    def _run_malicious_attack(self, client_idx, dataloader, attack_epochs, current_epoch):
+        """
+        执行恶意客户端的本地微调攻击 (Mode B), 并返回"被泄露的模型"。
+
+        这个方法负责把攻击与主任务训练**彻底隔离**, 使攻击强度
+        (--malicious_ft_epochs) 不影响全局模型的训练轨迹与最终准确率:
+
+        1. **随机数隔离** (:func:`utils.rng_utils.isolated_rng`):
+           攻击段会多消耗 dataloader shuffle 与 dropout 的随机数。若不隔离,
+           排在它后面的客户端、以及之后所有轮次的随机流都会错位, 最终全局
+           准确率会随攻击强度漂移 —— 看起来像"攻击污染了主任务训练"。
+           隔离后, 攻击结束时的全局随机数流与"从未发生过攻击"逐位相同。
+
+        2. **聚合隔离**: 攻击的产物只作为"被泄露的模型"返回, **不**放进
+           local_ws, 因此不参与 FedAvg。联邦段的贡献在攻击前已快照。
+
+        3. **状态隔离**: 攻击在 self.model 上就地训练, 但调用方已在攻击前
+           深拷贝了联邦段的结果, 因此聚合贡献不会被就地训练污染。
+
+        Args:
+            client_idx: 恶意客户端 ID
+            dataloader: 该客户端的本地数据加载器 (与联邦段同一个)
+            attack_epochs: 额外微调轮数 (攻击强度)
+            current_epoch: 当前全局轮次 (0 索引), 用于学习率调度
+
+        Returns:
+            攻击后模型的 state_dict (深拷贝); 攻击未执行时返回 None
+        """
+        if attack_epochs <= 0:
+            return None
+
+        # 联邦段的产物已被调用方快照, 这里可以安全地就地训练 self.model。
+        with isolated_rng():
+            attacked_state = self.trainer.attack_finetune(
+                dataloader=dataloader,
+                attack_epochs=attack_epochs,
+                lr=self.lr,
+                client_id=client_idx,
+                current_epoch=current_epoch,
+                total_epochs=self.epochs,
+            )
+
+        return attacked_state
+
     def _get_current_malicious_client(self, epoch, idxs_users):
         """
         获取当前轮次的恶意客户端ID
@@ -1782,7 +1862,12 @@ class FederatedLearningOnChestMNIST(Experiment):
             return None
 
         client_idx = list(idxs_users).index(leaked_client)
-        leaked_model = local_ws[client_idx]
+
+        # 泄漏的模型 = 恶意客户端**攻击后**的模型 (而不是联邦段的结果)。
+        # 这正是 Mode B 攻击的语义: 攻击者微调冲淡水印后再泄露。
+        # 若本轮没有执行攻击 (ft=0), 则退回到联邦段的结果。
+        attacked_model = self._attacked_leak_models.get(leaked_client)
+        leaked_model = attacked_model if attacked_model is not None else local_ws[client_idx]
 
         # 深拷贝以保存泄漏的模型
         leaked_model_copy = {}
@@ -1796,10 +1881,14 @@ class FederatedLearningOnChestMNIST(Experiment):
             'round': epoch + 1,
             'leaked_client': leaked_client,
             'model_params': leaked_model_copy,
-            'leak_type': 'post_training'  # 标记为训练后泄露
+            'leak_type': 'post_training',  # 标记为训练后泄露
+            'attacked': attacked_model is not None,  # 本次泄漏的是否是攻击后的模型
         }
 
-        logging.info(f"[训练后泄漏模拟] 第 {epoch + 1} 轮 - 客户端 {leaked_client} 的训练后模型泄漏")
+        logging.info(
+            f"[训练后泄漏模拟] 第 {epoch + 1} 轮 - 客户端 {leaked_client} 的"
+            f"{'攻击后' if attacked_model is not None else '训练后'}模型泄漏"
+        )
 
         return leak_info
 

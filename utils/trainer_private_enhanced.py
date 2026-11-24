@@ -350,29 +350,30 @@ class TrainerPrivateEnhanced:
         except Exception as e:
             print(f"⚠️ 水印嵌入失败: {e}")
 
-    def local_update(self, dataloader, local_ep, lr, client_id, current_epoch=0, total_epochs=100,
-                     skip_gradient_scaling=False, skip_watermark_restore=False,
-                     attack_epochs=0):
-        """本地更新，支持MultiLoss和自编码器训练
+    # ----------------------------------------------------------------- #
+    # 联邦段 (FedAvg 的贡献)
+    # ----------------------------------------------------------------- #
+    def local_update(self, dataloader, local_ep, lr, client_id, current_epoch=0, total_epochs=100):
+        """本地更新 —— **只做联邦段** (local_ep 轮)。
 
-        两段式训练 (Mode B 攻击语义):
-        - **联邦段** (local_ep 轮): 联邦学习的一部分。恶意客户端在这一段
-          与诚实客户端完全一致 —— 照常做水印梯度缩放、照常写回权威水印。
-        - **攻击段** (attack_epochs 轮, 仅恶意客户端): 独立于联邦训练之外的
-          额外微调, 用来破坏水印。这一段**不执行**水印梯度缩放
-          (skip_gradient_scaling=True) 且**不执行**参数恢复
-          (skip_watermark_restore=True)。
+        攻击段已拆分到 :meth:`attack_finetune`, 由 main.py 在联邦段之后
+        显式调用。这样做是为了保证 **攻击与主任务训练严格隔离**:
 
-        两段用同一个 optimizer 连续执行, 因此攻击段是在联邦段结果之上继续
-        微调, 而不是替换掉联邦段。attack_epochs=0 时恶意客户端与诚实客户端
-        等价 (干净对照点)。
+        - 联邦段对所有客户端 (含恶意客户端) 完全一致: 照常做水印梯度缩放。
+          恶意客户端在联邦段与诚实客户端**逐位等价**。
+        - 攻击段的产物**不进入 FedAvg 聚合** (main.py 只把联邦段结果放进
+          local_ws), 也不会扰动全局随机数流 (见 utils/rng_utils.isolated_rng)。
 
-        Args:
-            skip_gradient_scaling: 攻击段是否跳过水印梯度缩放。联邦段始终执行
-                缩放 (无论是否为恶意客户端), 保证联邦部分完全正常。
-            skip_watermark_restore: 攻击段是否跳过参数恢复 (不把权威水印写回
-                模型)。联邦段始终写回。仅恶意客户端的攻击段为 True。
-            attack_epochs: 攻击段的额外微调轮数 (0 = 不做攻击)。
+        注: 增强模式下**没有**"训练后写回权威水印"这一步 —— 权威值是在
+        下发阶段由 ``main._generate_customized_model`` 写进定制模型的
+        ``P_k``, 联邦段只做梯度缩放来控制"水印区被任务梯度推动多少"。
+        攻击段则完全不缩放, 因此能把刚写进去的权威值冲淡。
+
+        因此, 在不同的 --malicious_ft_epochs 下, 联邦训练轨迹与最终全局
+        模型应当**完全一致** —— 攻击强度只影响"被泄露的那个模型"。
+
+        Returns:
+            (state_dict, mean_loss, mean_acc) —— 联邦段的结果。
         """
         self.model.to(self.device)
         self.model.train()
@@ -382,123 +383,228 @@ class TrainerPrivateEnhanced:
                 self.mask_manager.update_encoder_mask(client_id)
             except Exception as e:
                 print(f"⚠️ 客户端{client_id}掩码更新失败: {e}")
-        
-        # 如果启用学习率调度器，根据全局轮次计算当前学习率
-        if self.args and getattr(self.args, 'use_lr_scheduler', False):
-            import math
-            # 余弦退火：基于全局训练轮次
-            progress = current_epoch / total_epochs  # 0 到 1
-            lr_min = lr * 0.01
-            adjusted_lr = lr_min + (lr - lr_min) * (1 + math.cos(math.pi * progress)) / 2
-        else:
-            adjusted_lr = lr
-        
-        # 根据args.optim参数选择优化器（使用调整后的学习率）
-        if self.args and hasattr(self.args, 'optim'):
-            if self.args.optim.lower() == 'adam':
-                self.optimizer = torch.optim.Adam(self.model.parameters(), lr=adjusted_lr, weight_decay=getattr(self.args, 'wd', 0.0))
-            else:  # 默认使用SGD
-                self.optimizer = torch.optim.SGD(self.model.parameters(), lr=adjusted_lr, momentum=0.9, weight_decay=getattr(self.args, 'wd', 0.0))
-        else:
-            # 向后兼容：如果没有args或optim参数，使用SGD
-            self.optimizer = torch.optim.SGD(self.model.parameters(), lr=adjusted_lr, momentum=0.9)
 
-        epoch_loss, epoch_acc = [], []
+        adjusted_lr = self._resolve_lr(lr, current_epoch, total_epochs)
 
-        def _run_phase(n_epochs, phase_tag, phase_skip_scaling):
-            """跑 n_epochs 轮本地训练, 返回该段的 (最后损失, 最后准确率)。
+        # 优化器 (联邦段与攻击段共用同一个, 保证攻击是"在联邦结果上继续微调")
+        self.optimizer = self._build_optimizer(adjusted_lr)
 
-            phase_skip_scaling: 该段是否跳过水印梯度缩放。
-              - 联邦段 (phase_tag='fl'): 恒为 False —— 联邦部分完全正常,
-                恶意客户端在这一段与诚实客户端一致。
-              - 攻击段 (phase_tag='atk'): 恒为 True —— 不保护水印。
-            """
-            last_loss, last_acc = None, None
-            for epoch in range(n_epochs):
-                loss_meter = 0.0
-                acc_meter = 0.0
-                run_count = 0
+        epoch_loss, epoch_acc = self._run_training_phase(
+            dataloader=dataloader,
+            n_epochs=local_ep,
+            phase_tag='FL',
+            phase_skip_scaling=False,
+            client_id=client_id,
+            current_epoch=current_epoch,
+            total_epochs=total_epochs,
+            adjusted_lr=adjusted_lr,
+        )
 
-                for batch_idx, (x, y) in enumerate(dataloader):
-                    x, y = x.to(self.device), y.to(self.device)
-                    self.optimizer.zero_grad()
-
-                    pred = self.model(x)
-                    main_loss = self.get_loss_function(pred, y)
-
-                    # 计算最终损失并反向传播（包含对比正则项）
-                    if current_epoch == 0:
-                        # 第一轮只使用主任务损失
-                        total_loss = main_loss
-                        total_loss.backward()
-                    else:
-                        # 获取掩码用于对比正则项
-                        if self.mask_manager:
-                            target_mask, encoder_mask, effective_mask = self.mask_manager.get_masks(self.device)
-                        else:
-                            target_mask, encoder_mask, effective_mask = None, None, None
-
-                        # 使用 compute_loss_and_backward 正确应用对比正则项
-                        total_loss = self.multi_loss.compute_loss_and_backward(
-                            main_loss,
-                            target_mask,
-                            encoder_mask,
-                            effective_mask,
-                            current_epoch,
-                            total_epochs,
-                            skip_gradient_scaling=phase_skip_scaling
-                        )
-
-                    # 梯度裁剪
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
-                    self.optimizer.step()
-
-                    batch_acc = self._compute_accuracy(pred, y)
-                    acc_meter += batch_acc.item() * x.size(0) / 100.0
-                    loss_meter += main_loss.item() * x.size(0)
-                    run_count += x.size(0)
-
-                    # 定期清理内存，防止内存泄漏
-                    if batch_idx % 3 == 0:  # 更频繁的内存清理
-                        torch.cuda.empty_cache()
-
-                    # 每20个批次进行激进内存清理
-                    if batch_idx % 20 == 0 and batch_idx > 0:
-                        self._aggressive_memory_cleanup()
-
-                loss_meter /= run_count
-                acc_meter /= run_count
-
-                epoch_loss.append(loss_meter)
-
-                # 每个epoch结束后清理内存
-                torch.cuda.empty_cache()
-                epoch_acc.append(acc_meter)
-                last_loss, last_acc = loss_meter, acc_meter
-
-                # 简洁输出：只在最后epoch打印
-                if epoch + 1 == n_epochs:
-                    from tqdm import tqdm
-                    tqdm.write(f"C{client_id} {phase_tag} E{epoch+1}/{n_epochs}: "
-                               f"L={loss_meter:.4f} A={acc_meter:.4f} LR={adjusted_lr:.6f}")
-
-            return last_loss, last_acc
-
-        # ---- 联邦段: local_ep 轮, 照常保护水印 (恶意客户端与诚实客户端一致) ----
-        _run_phase(local_ep, 'FL', False)
-
-        # ---- 攻击段: attack_epochs 轮, 独立于联邦训练之外的额外微调 ----
-        # 不做梯度缩放 (不保护水印), 用来冲淡下发模型里写入的权威水印。
-        # attack_epochs=0 时不执行, 恶意客户端与诚实客户端完全等价。
-        if attack_epochs and attack_epochs > 0:
-            _run_phase(attack_epochs, 'ATK', True)
-
-        # 差分隐私噪声
-        if self.dp:
-            for param in self.model.parameters():
-                param.data = param.data + torch.normal(torch.zeros(param.size()), self.sigma).to(self.device)
+        # 差分隐私噪声 (联邦段贡献进聚合之前)
+        self._apply_dp_noise()
 
         return self.model.state_dict(), np.mean(epoch_loss), np.mean(epoch_acc)
+
+    # ----------------------------------------------------------------- #
+    # 攻击段 (恶意客户端的额外本地微调) —— 严格隔离在联邦训练之外
+    # ----------------------------------------------------------------- #
+    def attack_finetune(self, dataloader, attack_epochs, lr, client_id,
+                        current_epoch=0, total_epochs=100):
+        """恶意客户端的额外"清洗式"微调 (Mode B 攻击)。
+
+        语义: 在联邦段结果之上**追加** N 轮本地微调, 目的是把下发模型中
+        写入的权威水印冲淡, 模拟"拿到模型后反复本地微调以规避水印检测"
+        的攻击者行为。
+
+        攻击者约束:
+          - 与联邦本地训练**一致**的学习率 (lr) 与批量大小 (同一个 dataloader)
+          - 使用该客户端的**本地数据**
+          - **不执行**水印梯度缩放 (phase_skip_scaling=True)
+          - **不执行**参数恢复 (不把权威水印写回)
+
+        隔离保证 (需要 main.py 配合):
+          - 本方法**只**产出"被泄露的那个模型", 该结果不进入 FedAvg 聚合;
+          - 调用方用 utils.rng_utils.isolated_rng 包住本方法, 因此攻击段
+            消耗的随机数 (dataloader shuffle / dropout) 不会泄漏到主任务
+            训练轨迹上;
+          - MultiLoss 的诊断统计 (EMA 等) 在攻击段前后保持不变, 避免
+            Excel 里的 capping 诊断随攻击强度漂移。
+
+        Returns:
+            攻击后模型的 state_dict (深拷贝, 与 self.model 解耦);
+            attack_epochs <= 0 时返回 None。
+        """
+        if not attack_epochs or attack_epochs <= 0:
+            return None
+
+        self.model.to(self.device)
+        self.model.train()
+
+        adjusted_lr = self._resolve_lr(lr, current_epoch, total_epochs)
+
+        # 攻击段沿用联邦段的 optimizer (同一 lr, 动量状态延续) —— 若攻击段
+        # 被单独调用 (没有先跑 local_update), 则退化为新建一个 optimizer。
+        if self.optimizer is None:
+            self.optimizer = self._build_optimizer(adjusted_lr)
+
+        # 快照 MultiLoss 诊断统计, 攻击段结束后恢复 (不让攻击污染主任务诊断)
+        ml_state = self._capture_multiloss_state()
+
+        try:
+            self._run_training_phase(
+                dataloader=dataloader,
+                n_epochs=attack_epochs,
+                phase_tag='ATK',
+                phase_skip_scaling=True,
+                client_id=client_id,
+                current_epoch=current_epoch,
+                total_epochs=total_epochs,
+                adjusted_lr=adjusted_lr,
+            )
+        finally:
+            self._restore_multiloss_state(ml_state)
+
+        # 差分隐私噪声
+        self._apply_dp_noise()
+
+        # 深拷贝: 返回值必须与 self.model 解耦, 否则调用方后续再训练
+        # self.model 会把这个"快照"一起改掉。
+        return {k: v.detach().clone() for k, v in self.model.state_dict().items()}
+
+    # ----------------------------------------------------------------- #
+    # 内部工具
+    # ----------------------------------------------------------------- #
+    def _resolve_lr(self, lr, current_epoch, total_epochs):
+        """按全局轮次计算当前学习率 (联邦段与攻击段必须一致)。"""
+        if self.args and getattr(self.args, 'use_lr_scheduler', False):
+            import math
+            progress = current_epoch / total_epochs  # 0 到 1
+            lr_min = lr * 0.01
+            return lr_min + (lr - lr_min) * (1 + math.cos(math.pi * progress)) / 2
+        return lr
+
+    def _build_optimizer(self, adjusted_lr):
+        """按 args.optim 构建优化器。"""
+        if self.args and hasattr(self.args, 'optim'):
+            if self.args.optim.lower() == 'adam':
+                return torch.optim.Adam(
+                    self.model.parameters(), lr=adjusted_lr,
+                    weight_decay=getattr(self.args, 'wd', 0.0))
+            return torch.optim.SGD(
+                self.model.parameters(), lr=adjusted_lr, momentum=0.9,
+                weight_decay=getattr(self.args, 'wd', 0.0))
+        return torch.optim.SGD(self.model.parameters(), lr=adjusted_lr, momentum=0.9)
+
+    def _apply_dp_noise(self):
+        """差分隐私噪声 (若启用)。"""
+        if self.dp:
+            for param in self.model.parameters():
+                param.data = param.data + torch.normal(
+                    torch.zeros(param.size()), self.sigma).to(self.device)
+
+    def _capture_multiloss_state(self):
+        """快照 MultiLoss 的诊断统计 (EMA / 当前值), 供攻击段前后恢复。"""
+        ml = getattr(self, 'multi_loss', None)
+        if ml is None:
+            return None
+        keys = ('_ema_gm', '_ema_gh', '_ema_ratio', '_is_initialized',
+                'current_grad_M', 'current_grad_H', 'current_var_M', 'current_var_H',
+                'current_wm_grad', 'current_non_wm_grad', 'current_wm_ratio',
+                'current_wm_ratio_after_cap', 'cap_applied', 'cap_scale_factor')
+        return {k: getattr(ml, k, None) for k in keys}
+
+    def _restore_multiloss_state(self, state):
+        """恢复 MultiLoss 的诊断统计。"""
+        if not state:
+            return
+        ml = getattr(self, 'multi_loss', None)
+        if ml is None:
+            return
+        for k, v in state.items():
+            if v is not None:
+                setattr(ml, k, v)
+
+    def _run_training_phase(self, dataloader, n_epochs, phase_tag, phase_skip_scaling,
+                            client_id, current_epoch, total_epochs, adjusted_lr):
+        """跑 n_epochs 轮本地训练, 返回 (epoch_loss 列表, epoch_acc 列表)。
+
+        phase_skip_scaling: 该段是否跳过水印梯度缩放。
+          - 联邦段 (phase_tag='FL'): 恒为 False —— 联邦部分完全正常,
+            恶意客户端在这一段与诚实客户端一致。
+          - 攻击段 (phase_tag='ATK'): 恒为 True —— 不保护水印。
+        """
+        epoch_loss, epoch_acc = [], []
+        last_loss, last_acc = None, None
+
+        for epoch in range(n_epochs):
+            loss_meter = 0.0
+            acc_meter = 0.0
+            run_count = 0
+
+            for batch_idx, (x, y) in enumerate(dataloader):
+                x, y = x.to(self.device), y.to(self.device)
+                self.optimizer.zero_grad()
+
+                pred = self.model(x)
+                main_loss = self.get_loss_function(pred, y)
+
+                # 计算最终损失并反向传播（包含对比正则项）
+                if current_epoch == 0:
+                    # 第一轮只使用主任务损失
+                    total_loss = main_loss
+                    total_loss.backward()
+                else:
+                    # 获取掩码用于对比正则项
+                    if self.mask_manager:
+                        target_mask, encoder_mask, effective_mask = self.mask_manager.get_masks(self.device)
+                    else:
+                        target_mask, encoder_mask, effective_mask = None, None, None
+
+                    # 使用 compute_loss_and_backward 正确应用对比正则项
+                    total_loss = self.multi_loss.compute_loss_and_backward(
+                        main_loss,
+                        target_mask,
+                        encoder_mask,
+                        effective_mask,
+                        current_epoch,
+                        total_epochs,
+                        skip_gradient_scaling=phase_skip_scaling
+                    )
+
+                # 梯度裁剪
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                self.optimizer.step()
+
+                batch_acc = self._compute_accuracy(pred, y)
+                acc_meter += batch_acc.item() * x.size(0) / 100.0
+                loss_meter += main_loss.item() * x.size(0)
+                run_count += x.size(0)
+
+                # 定期清理内存，防止内存泄漏
+                if batch_idx % 3 == 0:  # 更频繁的内存清理
+                    torch.cuda.empty_cache()
+
+                # 每20个批次进行激进内存清理
+                if batch_idx % 20 == 0 and batch_idx > 0:
+                    self._aggressive_memory_cleanup()
+
+            loss_meter /= run_count
+            acc_meter /= run_count
+
+            epoch_loss.append(loss_meter)
+
+            # 每个epoch结束后清理内存
+            torch.cuda.empty_cache()
+            epoch_acc.append(acc_meter)
+            last_loss, last_acc = loss_meter, acc_meter
+
+            # 简洁输出：只在最后epoch打印
+            if epoch + 1 == n_epochs:
+                from tqdm import tqdm
+                tqdm.write(f"C{client_id} {phase_tag} E{epoch+1}/{n_epochs}: "
+                           f"L={loss_meter:.4f} A={acc_meter:.4f} LR={adjusted_lr:.6f}")
+
+        return epoch_loss, epoch_acc
 
     def get_gradient_stats(self):
         """获取梯度统计量"""
