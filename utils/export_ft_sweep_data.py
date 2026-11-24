@@ -15,7 +15,16 @@
 ``说明``          每个 sheet 的含义与作图提示
 ``Long``          **逐轮长表** (作图主表): 每个 (攻击强度 x 轮次) 一行
 ``ByStrength``    每个攻击强度一行的汇总 (gap 统计、检测准确率)
-``RoundMatrix``   透视表: 行=攻击强度, 列=轮次, 值=gap (方便直接看趋势)
+``GapMatrix``     热力图数据: **行=联邦轮次 (纵轴), 列=攻击强度 (横轴)**, 值=Gap
+``LeakerMatrix``  同上, 值=泄漏者相似度
+``MaxOtherMatrix`` 同上, 值=第二高相似度
+``GapMatrix_T``   转置方向的备用表 (行=强度, 列=轮次)
+
+热力图在 Excel 里怎么画
+------------------------
+选中 ``GapMatrix`` 的数据区 (不含第一列的 Round) ->
+插入 -> 图表 -> 热力图。Excel 默认行=Y 轴、列=X 轴, 正好就是
+"横轴=攻击强度, 纵轴=联邦轮次", 不需要任何转置操作。
 
 ``Long`` sheet 的列 (与 ``export_plot_data.py`` 的 Fig4_FinetuneSim 保持一致,
 只是多了一个 ``FT_Epochs`` 维度):
@@ -232,7 +241,32 @@ def build_by_strength(long_df, metas):
 
 
 def build_round_matrix(long_df, value='Gap'):
-    """透视表: 行=攻击强度, 列=轮次, 值=gap/leaker 相似度"""
+    """透视表: **行=联邦轮次, 列=攻击强度**, 值=gap/leaker 相似度。
+
+    作图约定: 横轴 = 攻击强度 (本地微调轮数), 纵轴 = 联邦轮次 (Round),
+    单元格颜色 = 相似度/gap。这样正好是热力图的自然方向:
+    Excel 里选中数据区 -> 插入热力图 -> 行作为 Y 轴、列作为 X 轴即可,
+    不需要再手动转置。
+
+    (行=强度、列=轮次的旧方向仍保留在 "GapMatrix_T" / "LeakerMatrix_T")
+    """
+    if long_df is None or long_df.empty:
+        return None
+    col = {'Gap': 'Gap',
+           'Leaker_Similarity': 'Leaker_Similarity',
+           'MaxOther_Similarity': 'MaxOther_Similarity'}[value]
+    pv = long_df.pivot_table(index='Round', columns='FT_Epochs', values=col,
+                              aggfunc='first')
+    # 列按攻击强度升序 (10, 20, 30, 40, 50), 行按轮次升序
+    pv = pv.reindex(sorted(pv.columns), axis=1)
+    pv = pv.reindex(sorted(pv.index), axis=0)
+    pv.columns.name = 'FT_Epochs'
+    pv.index.name = 'Round'
+    return pv.reset_index()
+
+
+def build_round_matrix_transposed(long_df, value='Gap'):
+    """透视表 (旧方向): 行=攻击强度, 列=轮次。"""
     if long_df is None or long_df.empty:
         return None
     col = {'Gap': 'Gap',
@@ -240,7 +274,8 @@ def build_round_matrix(long_df, value='Gap'):
            'MaxOther_Similarity': 'MaxOther_Similarity'}[value]
     pv = long_df.pivot_table(index='FT_Epochs', columns='Round', values=col,
                               aggfunc='first')
-    pv = pv.reindex(sorted(pv.index))
+    pv = pv.reindex(sorted(pv.index), axis=0)
+    pv = pv.reindex(sorted(pv.columns), axis=1)
     pv.index.name = 'FT_Epochs'
     pv.columns.name = 'Round'
     return pv.reset_index()
@@ -259,12 +294,19 @@ def build_readme(metas):
         ['ByStrength', '每个攻击强度一行的汇总',
          f'{len(fts)} 行',
          '对比各攻击强度的 gap 均值/极值与检测准确率, 适合做柱状图或汇总表'],
-        ['RoundMatrix', 'Gap 透视表',
-         f'行={len(fts)} 个攻击强度, 列=轮次',
-         '行=FT_Epochs, 列=Round, 值=Gap; 颜色渐变可直接看趋势'],
-        ['LeakerMatrix', '泄漏者相似度透视表',
-         f'行={len(fts)} 个攻击强度, 列=轮次',
-         '行=FT_Epochs, 列=Round, 值=Leaker_Similarity'],
+        ['GapMatrix', 'Gap 热力图数据',
+         f'{150} 行(轮次) x {len(fts)} 列(攻击强度)',
+         '**行=Round(联邦轮次, 纵轴), 列=FT_Epochs(攻击强度, 横轴), 值=Gap**。'
+         '选中数据区直接插入热力图即可, 无需转置'],
+        ['LeakerMatrix', '泄漏者相似度热力图数据',
+         f'{150} 行(轮次) x {len(fts)} 列(攻击强度)',
+         '**行=Round(纵轴), 列=FT_Epochs(横轴), 值=Leaker_Similarity**'],
+        ['MaxOtherMatrix', '第二高相似度热力图数据',
+         f'{150} 行(轮次) x {len(fts)} 列(攻击强度)',
+         '**行=Round(纵轴), 列=FT_Epochs(横轴), 值=MaxOther_Similarity**'],
+        ['GapMatrix_T', 'Gap 透视表 (转置方向备用)',
+         f'{len(fts)} 行(强度) x 150 列(轮次)',
+         '行=FT_Epochs, 列=Round (旧方向), 备用'],
     ]
     return pd.DataFrame(rows, columns=['Sheet', '内容', '覆盖范围', '作图提示'])
 
@@ -310,8 +352,11 @@ def main(argv=None):
         os.makedirs(out_dir, exist_ok=True)
 
     by_strength = build_by_strength(long_df, metas)
+    # 热力图方向: 行=Round(轮次, 纵轴), 列=FT_Epochs(攻击强度, 横轴)
     gap_matrix = build_round_matrix(long_df, 'Gap')
     leak_matrix = build_round_matrix(long_df, 'Leaker_Similarity')
+    other_matrix = build_round_matrix(long_df, 'MaxOther_Similarity')
+    gap_matrix_t = build_round_matrix_transposed(long_df, 'Gap')
 
     with pd.ExcelWriter(out_file, engine='openpyxl') as writer:
         build_readme(metas).to_excel(writer, sheet_name='说明', index=False)
@@ -325,11 +370,19 @@ def main(argv=None):
 
         if gap_matrix is not None:
             gap_matrix.to_excel(writer, sheet_name='GapMatrix', index=False)
-            print(f'[OK] GapMatrix         ({len(gap_matrix)} 行)')
+            print(f'[OK] GapMatrix         ({len(gap_matrix)} 行 x {gap_matrix.shape[1]-1} 列, 行=轮次)')
 
         if leak_matrix is not None:
             leak_matrix.to_excel(writer, sheet_name='LeakerMatrix', index=False)
-            print(f'[OK] LeakerMatrix      ({len(leak_matrix)} 行)')
+            print(f'[OK] LeakerMatrix      ({len(leak_matrix)} 行, 行=轮次)')
+
+        if other_matrix is not None:
+            other_matrix.to_excel(writer, sheet_name='MaxOtherMatrix', index=False)
+            print(f'[OK] MaxOtherMatrix    ({len(other_matrix)} 行, 行=轮次)')
+
+        if gap_matrix_t is not None:
+            gap_matrix_t.to_excel(writer, sheet_name='GapMatrix_T', index=False)
+            print(f'[OK] GapMatrix_T       ({len(gap_matrix_t)} 行, 行=强度, 备用)')
 
     print(f'\n[OK] 输出: {out_file}')
     return 0
