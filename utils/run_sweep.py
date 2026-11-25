@@ -146,10 +146,10 @@ EXPERIMENT_MODE = 'fidelity'   # 'robustness' (场景①) 或 'fidelity' (场景
 #   '0.3' -> 默认值
 #   '0.5' -> 弱压制
 #   '0.8' -> 极弱压制（几乎只压制超出部分）
-GRAD_TARGET_RATIOS = ['0.1', '0.3', '0.5', '0.8']
+GRAD_TARGET_RATIOS = ['0.3', '0.5', '0.8']
 
 DATASETS = ['chestmnist']
-MODELS = ['alexnet']
+MODELS = ['resnet']
 CLIENT_NUMS = ['5', '10', '20']
 
 # ---- 遍历维度: 恶意客户端本地微调轮数 (Mode B 攻击强度) ----
