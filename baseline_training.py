@@ -16,7 +16,18 @@
   7. 指标同时导出 Excel，字段与 main.py 的 stats_rows 对齐
 
 用法:
+    # 不带参数直接跑，全部使用 get_baseline_config() 里的默认值
     python baseline_training.py
+
+    # 覆盖主要参数（批量脚本用的就是这些）
+    python baseline_training.py --dataset chestmnist --model_name resnet --client_num 20
+
+    # 其他可选参数
+    python baseline_training.py --epochs 150 --local_ep 2 --lr 0.001 --patience 10
+
+批量运行多个组合请用配套脚本：
+    python utils/run_baseline_sweep.py --dry_run   # 先看会跑哪些
+    python utils/run_baseline_sweep.py --yes       # 正式运行
 """
 
 import copy
@@ -44,18 +55,33 @@ import pandas as pd
 
 
 # ========================= 基准测试配置参数 ========================
-def get_baseline_config():
+#: 数据集预设（与 utils/dataset.py、utils/args.py 保持一致）
+DATASET_PRESETS = {
+    'chestmnist': {'num_classes': 14, 'in_channels': 1, 'input_size': 28,
+                   'task_type': 'multilabel'},
+    'cifar10': {'num_classes': 10, 'in_channels': 3, 'input_size': 32,
+                'task_type': 'multiclass'},
+    'cifar100': {'num_classes': 100, 'in_channels': 3, 'input_size': 32,
+                 'task_type': 'multiclass'},
+}
+
+
+def get_baseline_config(overrides=None):
     """
     基准测试配置 - 所有参数都在这里设置
     不依赖 args.py 和命令行参数
+
+    Args:
+        overrides: 可选的覆盖字典（键为属性名），会覆盖下面的默认值。
+                   用于批量脚本按实验维度注入参数。
     """
     config = SimpleNamespace()
-    
+
     # ==================== 实验基础配置 ====================
     config.gpu = '0'  # GPU设备ID
     config.dataset = 'chestmnist'  # 数据集: 'chestmnist', 'cifar10', 'cifar100'
     config.model_name = 'alexnet'  # 模型: 'alexnet', 'resnet'
-    
+
     # ==================== 联邦学习参数 ====================
     config.epochs = 150  # 全局训练轮次
     config.local_ep = 2  # 每个客户端的本地训练轮次
@@ -63,59 +89,62 @@ def get_baseline_config():
     config.client_num = 10  # 客户端数量
     config.frac = 1.0  # 参与训练的客户端比例 (1.0 = 100%)
     config.iid = True  # IID数据分布
-    
+
     # ==================== 优化器参数 ====================
     config.optim = 'adam'  # 优化器: 'sgd', 'adam'
     config.lr = 0.001  # 学习率
     config.wd = 0.0001  # 权重衰减 (L2正则化)
     config.use_lr_scheduler = True  # 使用余弦退火学习率调度器
     config.dropout_rate = 0.5  # Dropout率
-    
+
     # ==================== 差分隐私参数 ====================
     config.dp = False  # 启用差分隐私
     config.sigma = 0.1  # 高斯噪声标准差
-    
-    # ==================== 数据集特定参数 ====================
-    # 这些参数会根据数据集自动设置
-    if config.dataset == 'chestmnist':
-        config.num_classes = 14
-        config.in_channels = 1  # 灰度图像
-        config.input_size = 28  # ChestMNIST图像尺寸
-        config.task_type = 'multilabel'  # 多标签分类
-    elif config.dataset == 'cifar10':
-        config.num_classes = 10
-        config.in_channels = 3  # RGB图像
-        config.input_size = 32  # CIFAR-10图像尺寸
-        config.task_type = 'multiclass'  # 多类别分类
-    elif config.dataset == 'cifar100':
-        config.num_classes = 100
-        config.in_channels = 3  # RGB图像
-        config.input_size = 32  # CIFAR-100图像尺寸
-        config.task_type = 'multiclass'  # 多类别分类
-    else:
-        raise ValueError(f"不支持的数据集: {config.dataset}")
-    
+
     # ==================== 损失函数参数 ====================
     config.class_weights = False  # 不使用类别权重
     config.pos_weight_factor = 1.0  # 正样本权重因子（仅在class_weights=True时使用）
     config.use_multiloss = False  # 基准模式不使用多重损失
     config.use_focal_loss = False  # 基准模式不使用Focal Loss
-    
+
     # ==================== 水印相关参数（基准模式禁用）====================
     config.enable_watermark = False  # 基准模式禁用水印
     config.watermark_mode = 'baseline'
     config.use_key_matrix = False
-    
+
     # ==================== 保存路径参数 ====================
     config.save_model_dir = 'save'  # 模型保存目录
     config.save_excel_dir = 'save/excel'  # Excel保存目录
     config.log_file = './logs/console_baseline.logs'  # 日志文件路径
     config.data_root = './data'  # 数据集根目录
-    
+
     # ==================== 其他参数 ====================
     config.log_interval = 1  # 评估间隔
     config.baseline_mode = True  # 基准模式标志
     config.patience = 10  # Early stopping耐心值（如果验证指标连续N轮未提升则停止训练，设置为0禁用）
+
+    # ---- 先应用外部覆盖（允许覆盖上面任何字段）----
+    if overrides:
+        for key, value in overrides.items():
+            if value is None:
+                continue
+            setattr(config, key, value)
+
+    # ---- 数据集特定参数（根据**最终**的 dataset 自动设置）----
+    if config.dataset not in DATASET_PRESETS:
+        raise ValueError(
+            f"不支持的数据集: {config.dataset} "
+            f"(可选: {list(DATASET_PRESETS.keys())})")
+    preset = DATASET_PRESETS[config.dataset]
+    config.num_classes = preset['num_classes']
+    config.in_channels = preset['in_channels']
+    config.input_size = preset['input_size']
+    config.task_type = preset['task_type']
+
+    # ---- 校验模型类型 ----
+    if config.model_name not in ('alexnet', 'resnet', 'resnet18'):
+        raise ValueError(
+            f"不支持的模型: {config.model_name} (可选: alexnet, resnet)")
 
     return config
 
@@ -541,10 +570,70 @@ class BaselineFederatedLearning(Experiment):
             logging.warning("⚠️ 没有找到最佳模型状态，跳过模型保存")
 
 
-def main():
+def parse_args(argv=None):
+    """解析命令行参数。
+
+    所有参数都是**可选**的；不传时用 get_baseline_config() 里的默认值，
+    因此直接 `python baseline_training.py` 的行为与改动前一致。
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description='基准联邦学习实验（不含水印）',
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+
+    # ---- 批量实验的主要三个维度 ----
+    parser.add_argument('--dataset', type=str, default=None,
+                        choices=list(DATASET_PRESETS.keys()),
+                        help='数据集')
+    parser.add_argument('--model_name', type=str, default=None,
+                        choices=['alexnet', 'resnet'],
+                        help='模型架构')
+    parser.add_argument('--client_num', type=int, default=None,
+                        help='客户端数量')
+
+    # ---- 其余常用参数（可选覆盖）----
+    parser.add_argument('--epochs', type=int, default=None, help='全局训练轮次')
+    parser.add_argument('--local_ep', type=int, default=None, help='本地训练轮次')
+    parser.add_argument('--batch_size', type=int, default=None, help='批次大小')
+    parser.add_argument('--frac', type=float, default=None, help='客户端参与比例')
+    parser.add_argument('--lr', type=float, default=None, help='学习率')
+    parser.add_argument('--wd', type=float, default=None, help='权重衰减')
+    parser.add_argument('--optim', type=str, default=None,
+                        choices=['sgd', 'adam'], help='优化器')
+    parser.add_argument('--iid', dest='iid', action='store_true', default=None,
+                        help='使用 IID 数据分布')
+    parser.add_argument('--non_iid', dest='iid', action='store_false',
+                        help='使用 Non-IID 数据分布')
+    parser.add_argument('--dp', dest='dp', action='store_true', default=None,
+                        help='启用差分隐私噪声')
+    parser.add_argument('--sigma', type=float, default=None, help='高斯噪声标准差')
+    parser.add_argument('--patience', type=int, default=None,
+                        help='Early stopping 耐心值（0 = 禁用）')
+    parser.add_argument('--no_lr_scheduler', dest='use_lr_scheduler',
+                        action='store_false', default=None,
+                        help='禁用余弦退火学习率调度器')
+    parser.add_argument('--gpu', type=str, default=None, help='GPU设备ID')
+
+    # ---- 输出路径 ----
+    parser.add_argument('--save_model_dir', type=str, default=None,
+                        help='模型保存根目录')
+    parser.add_argument('--save_excel_dir', type=str, default=None,
+                        help='Excel 保存目录')
+    parser.add_argument('--log_file', type=str, default=None, help='日志文件路径')
+
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
     """主函数"""
-    # 获取基准测试配置（所有参数都在配置函数中定义）
-    args = get_baseline_config()
+    cli = parse_args(argv)
+
+    # 把命令行里显式给出的参数转成覆盖字典（None 表示未指定，保留默认值）
+    overrides = {k: v for k, v in vars(cli).items() if v is not None}
+
+    # 获取基准测试配置（默认值 + 命令行覆盖）
+    args = get_baseline_config(overrides)
 
     # ★ 设置 GPU 可见性 + 随机种子（必须在 CUDA 初始化之前）
     prepare_environment(args)
