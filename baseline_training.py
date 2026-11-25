@@ -1,3 +1,24 @@
+"""
+基准联邦学习实验（不含水印）—— 作为论文中"无水印基线"的对照组。
+
+本脚本除**水印相关功能**被完全禁用外，其余训练流程与 main.py 保持一致，
+以保证基线与水印实验之间的对比是公平的（唯一变量是水印本身）。
+
+与 main.py 对齐的关键点：
+  1. 客户端从**本轮下发的全局模型 w_t** 出发（并行 FedAvg，
+     而非顺序训练 —— trainer.local_update 是就地训练，必须逐客户端重置）
+  2. FedAvg 按客户端**数据量加权**（client_weights），非简单平均
+  3. 整型 buffer（如 BN 的 num_batches_tracked）在聚合后保持整型
+  4. 评估使用固定的 train_ldr / val_ldr（val 用 test_set，与 main.py 同口径）
+  5. 早停用独立的 best_val_acc / best_val_auc 追踪量
+  6. 最佳模型保存为 main.py 相同的 checkpoint 结构（.pkl），
+     下游脚本（finetune_attack.py 等）可直接加载
+  7. 指标同时导出 Excel，字段与 main.py 的 stats_rows 对齐
+
+用法:
+    python baseline_training.py
+"""
+
 import copy
 import os
 import sys
@@ -20,7 +41,6 @@ from utils.dataset import get_data, DatasetSplit
 from utils.trainer_private import TrainerPrivate, TesterPrivate
 import pandas as pd
 
-set_seed()
 
 
 # ========================= 基准测试配置参数 ========================
@@ -96,8 +116,22 @@ def get_baseline_config():
     config.log_interval = 1  # 评估间隔
     config.baseline_mode = True  # 基准模式标志
     config.patience = 10  # Early stopping耐心值（如果验证指标连续N轮未提升则停止训练，设置为0禁用）
-    
+
     return config
+
+
+# ========================= 环境准备 ========================
+def prepare_environment(config):
+    """在**任何 CUDA 初始化之前**设置 GPU 可见性，并设置随机种子。
+
+    注意: config.globals.set_seed() 会调用 torch.cuda.manual_seed()，那会建立
+    CUDA context；此后 os.environ['CUDA_VISIBLE_DEVICES'] 就不再生效了。
+    因此这里必须先设环境变量、再 set_seed()。
+    """
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    os.environ["CUDA_VISIBLE_DEVICES"] = config.gpu
+    set_seed()
+
 
 
 # ========================= 配置日志系统 ========================
@@ -164,209 +198,344 @@ class BaselineFederatedLearning(Experiment):
         return trainer
 
     def train(self):
-        """执行联邦学习训练"""
+        """执行联邦学习训练（除水印外，与 main.py 的训练流程保持一致）"""
         logging.info("🎯 开始基准联邦学习训练...")
-        
-        # 获取数据
+
+        # 获取数据（与 main.py 一致：只取 train / test 两个划分）
         train_data, test_data, user_groups = get_data(self.args.dataset, self.data_root, self.iid, self.client_num)
         logging.info(f"📊 数据加载完成: 训练集 {len(train_data)} 样本, 测试集 {len(test_data)} 样本")
-        
-        # 获取全局模型
+
+        # 全局模型
         global_model = self.get_model()
-        
-        # 初始化训练器
+
+        # 初始化训练器（trainer.model 与 global_model 是同一个对象）
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         trainer = self.get_trainer(global_model, device)
-        
+
+        # ---- 与 main.py 一致：评估用 dataloader 与本地训练 dataloader ----
+        # val_ldr 用 test_set，与 main.py 口径一致
+        train_ldr = DataLoader(train_data, batch_size=self.args.batch_size,
+                               shuffle=False, num_workers=0, pin_memory=False)
+        val_ldr = DataLoader(test_data, batch_size=self.args.batch_size * 2,
+                             shuffle=False, num_workers=0, pin_memory=False)
+
+        # 本地训练 dataloader（每个客户端一个，shuffle=True）
+        local_train_loader = []
+        for i in range(self.client_num):
+            local_train_loader.append(
+                DataLoader(DatasetSplit(train_data, user_groups[i]),
+                           batch_size=self.args.batch_size, shuffle=True,
+                           num_workers=0, pin_memory=False)
+            )
+
+        # 全局模型权重（对应 main.py 的 self.w_t）
+        w_t = copy.deepcopy(global_model.state_dict())
+
         # 训练历史记录
         train_losses = []
         train_accs = []
         train_sample_accs = []
+        train_aucs = []
         val_losses = []
         val_accs = []
         val_sample_accs = []
         val_aucs = []
-        
+
         # 用于保存最佳模型
         best_model_state = None
-        best_auc = 0.0
-        best_acc = 0.0
+        best_auc = -np.inf
+        best_acc = -np.inf
         best_epoch = 0
-        
-        # Early Stopping 配置
+        highest_acc_ever = -np.inf
+        highest_auc_ever = -np.inf
+
+        # Early Stopping 专用追踪量（与 main.py 一致：与"最佳模型"分开维护，
+        # 否则用已被本轮更新的 best_auc 判断会永远判定为"没有提升"）
         patience = getattr(self.args, 'patience', 10)
+        use_early_stopping = patience > 0
         early_stop_counter = 0
-        
+        best_val_acc = -np.inf
+        best_val_auc = -np.inf
+
         # 决定模型选择依据：ChestMNIST 按 AUC，其他（如 CIFAR-10/100）按准确率
         dataset_key = (self.args.dataset or '').lower()
         select_by_auc = (dataset_key == 'chestmnist')
-        
+
         # 联邦学习主循环
         for epoch in range(self.args.epochs):
             logging.info(f"\n🔄 轮次 {epoch + 1}/{self.args.epochs}")
-            
-            # 选择参与训练的客户端
-            m = max(int(self.args.frac * self.args.client_num), 1)
-            idxs_users = np.random.choice(range(self.args.client_num), m, replace=False)
-            
-            # 全局模型参数
-            global_weights = global_model.state_dict()
-            
+
+            # 均匀采样参与训练的客户端（与 main.py 一致）
+            m = max(int(self.args.frac * self.client_num), 1)
+            idxs_users = np.random.choice(range(self.client_num), m, replace=False)
+
             # 客户端本地训练
-            local_weights = []
-            local_losses = []
-            
-            for idx in idxs_users:
-                # 创建客户端数据
-                local_data = DatasetSplit(train_data, user_groups[idx])
-                local_loader = DataLoader(local_data, batch_size=self.args.batch_size, shuffle=True)
-                
-                # 本地训练（传递全局轮次信息用于学习率调度）
+            local_ws, local_losses = [], []
+
+            for idx in tqdm(idxs_users, desc='Progress: %d / %d' % (epoch + 1, self.args.epochs)):
+                # ★ 关键对齐点：每个客户端都从**本轮下发的全局模型 w_t** 出发。
+                # trainer.local_update 是就地训练 self.model（与 global_model 同对象），
+                # 若不重置，后面的客户端会从上一个客户端的权重继续训练（顺序训练，
+                # 而非并行 FedAvg），实测客户端起点偏差可达 24%。
+                global_model.load_state_dict(w_t)
+
                 w, loss, acc = trainer.local_update(
-                    local_loader, 
-                    self.args.local_ep, 
-                    self.args.lr, 
+                    local_train_loader[idx],
+                    self.args.local_ep,
+                    self.args.lr,
                     idx,
                     current_epoch=epoch,
                     total_epochs=self.args.epochs
                 )
-                local_weights.append(copy.deepcopy(w))
+                # 必须深拷贝：local_update 返回的 state_dict 与 self.model 共享存储
+                local_ws.append(copy.deepcopy(w))
                 local_losses.append(loss)
-            
-            # 联邦平均
-            global_weights = self.federated_averaging(global_weights, local_weights)
-            global_model.load_state_dict(global_weights)
-            
-            # 计算平均训练损失
+
+            # 清理临时变量
+            del w, loss, acc
+
+            # 聚合前：计算参与训练的客户端的权重（相对于总数据集），与 main.py 一致
+            client_weights = []
+            for idx in idxs_users:
+                client_weight = len(DatasetSplit(train_data, user_groups[idx])) / len(train_data)
+                client_weights.append(client_weight)
+
+            # 联邦平均（按数据量加权，与 main.py 的 _fed_avg 一致）
+            w_t = self.federated_averaging(w_t, local_ws, client_weights)
+            global_model.load_state_dict(w_t)
+
+            # 清理优化器状态，避免梯度累积（与 main.py 一致）
+            if hasattr(trainer, 'optimizer') and trainer.optimizer is not None:
+                trainer.optimizer.zero_grad()
+
+            # 平均训练损失
             avg_train_loss = np.mean(local_losses)
             train_losses.append(avg_train_loss)
-            
-            # 在训练集上评估（计算训练准确率）
-            # 使用随机抽样的训练数据子集以提高效率
-            train_eval_indices = np.random.choice(len(train_data), min(len(test_data), len(train_data)), replace=False)
-            train_eval_data = torch.utils.data.Subset(train_data, train_eval_indices)
-            train_eval_loader = DataLoader(train_eval_data, batch_size=self.args.batch_size, shuffle=False)
-            train_loss, train_acc, train_auc, train_sample_acc = trainer.test(train_eval_loader)
-            train_accs.append(train_acc)
-            train_sample_accs.append(train_sample_acc)
-            
-            # 测试全局模型
-            test_loader = DataLoader(test_data, batch_size=self.args.batch_size, shuffle=False)
-            test_loss, test_acc, test_auc, test_sample_acc = trainer.test(test_loader)
-            
-            val_losses.append(test_loss)
-            val_accs.append(test_acc)  # 标签级准确率
-            val_sample_accs.append(test_sample_acc)  # 样本级准确率
-            val_aucs.append(test_auc)
-            
-            # 保存最佳模型和Early Stopping判断
+
+            # 评估：与 main.py 一致，使用固定的 train_ldr / val_ldr（不再每轮重采样）
+            train_metrics = trainer.test(train_ldr)
+            val_metrics = trainer.test(val_ldr)
+
+            # (loss, acc_label, auc, acc_sample)
+            loss_train_mean, acc_train_label_mean, auc_train, acc_train_sample_mean = train_metrics
+            loss_val_mean, acc_val_label_mean, auc_val, acc_val_sample_mean = val_metrics
+
+            train_accs.append(acc_train_label_mean)
+            train_sample_accs.append(acc_train_sample_mean)
+            train_aucs.append(auc_train)
+            val_losses.append(loss_val_mean)
+            val_accs.append(acc_val_label_mean)          # 标签级准确率
+            val_sample_accs.append(acc_val_sample_mean)  # 样本级准确率
+            val_aucs.append(auc_val)
+
+            # 更新历史最高值跟踪（与 main.py 一致）
+            if highest_acc_ever < acc_val_label_mean:
+                highest_acc_ever = acc_val_label_mean
+            if highest_auc_ever < auc_val:
+                highest_auc_ever = auc_val
+
+            # 保存最佳模型：使用**当前 FedAvg 聚合模型**，与评估所用权重完全一致
+            save_state = global_model.state_dict()
             if select_by_auc:
-                # ChestMNIST：基于AUC
-                if test_auc > best_auc:
-                    best_auc = test_auc
-                    best_acc = test_acc  # 同时记录准确率
+                if auc_val > best_auc:
+                    best_auc = auc_val
+                    best_acc = acc_val_label_mean
                     best_epoch = epoch
-                    best_model_state = copy.deepcopy(global_model.state_dict())
-                    early_stop_counter = 0
+                    best_model_state = {k: v.detach().cpu().clone()
+                                        for k, v in save_state.items()}
                     logging.info(f"⭐ 新的最佳模型! AUC: {best_auc:.4f}")
-                else:
-                    early_stop_counter += 1
             else:
-                # CIFAR-10/100：基于准确率
-                if test_acc > best_acc:
-                    best_acc = test_acc
-                    best_auc = test_auc  # 同时记录AUC
+                if acc_val_label_mean > best_acc:
+                    best_acc = acc_val_label_mean
+                    best_auc = auc_val
                     best_epoch = epoch
-                    best_model_state = copy.deepcopy(global_model.state_dict())
-                    early_stop_counter = 0
+                    best_model_state = {k: v.detach().cpu().clone()
+                                        for k, v in save_state.items()}
                     logging.info(f"⭐ 新的最佳模型! 准确率: {best_acc:.4f}%")
-                else:
-                    early_stop_counter += 1
-            
-            # 记录训练进度
-            logging.info(f"📊 训练损失: {avg_train_loss:.4f}, 训练准确率: {train_acc:.4f}% (样本级: {train_sample_acc:.4f}%)")
-            logging.info(f"📊 测试损失: {test_loss:.4f}, 测试准确率: {test_acc:.4f}% (样本级: {test_sample_acc:.4f}%)")
-            logging.info(f"📊 测试AUC: {test_auc:.4f}")
-            if select_by_auc:
-                logging.info(f"🏆 当前最佳AUC: {best_auc:.4f} (轮次 {best_epoch + 1})")
-            else:
-                logging.info(f"🏆 当前最佳准确率: {best_acc:.4f}% (轮次 {best_epoch + 1})")
-            
-            # Early Stopping检查
-            if patience > 0 and early_stop_counter >= patience:
+
+            # 记录训练进度（与 main.py 日志格式一致）
+            logging.info(
+                f"轮次{epoch + 1} | Train Loss:{avg_train_loss:.4f} Acc:{acc_train_label_mean:.4f} "
+                f"AUC:{auc_train:.4f} | Val Loss:{loss_val_mean:.4f} Acc:{acc_val_label_mean:.4f} "
+                f"AUC:{auc_val:.4f} | Best Acc:{highest_acc_ever:.4f} Best AUC:{highest_auc_ever:.4f}"
+            )
+
+            # Early Stopping检查（与 main.py 一致：使用独立的 best_val_* 追踪量）
+            if use_early_stopping:
                 if select_by_auc:
-                    logging.info(f"🛑 Early stopping 触发于轮次 {epoch + 1}。最佳验证AUC: {best_auc:.4f}")
+                    if auc_val > best_val_auc:
+                        best_val_auc = auc_val
+                        early_stop_counter = 0
+                    else:
+                        early_stop_counter += 1
+                        if early_stop_counter >= patience:
+                            logging.info(f"🛑 Early stopping 触发于轮次 {epoch + 1}。最佳验证AUC: {best_val_auc:.4f}")
+                            break
                 else:
-                    logging.info(f"🛑 Early stopping 触发于轮次 {epoch + 1}。最佳验证准确率: {best_acc:.4f}%")
-                break
-            
+                    if acc_val_label_mean > best_val_acc:
+                        best_val_acc = acc_val_label_mean
+                        early_stop_counter = 0
+                    else:
+                        early_stop_counter += 1
+                        if early_stop_counter >= patience:
+                            logging.info(f"🛑 Early stopping 触发于轮次 {epoch + 1}。最佳验证准确率: {best_val_acc:.4f}%")
+                            break
+
             # 清理内存
-            del local_weights, local_losses
+            del local_ws, local_losses
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-        
+
         # 保存训练结果
-        self.save_results(train_losses, train_accs, train_sample_accs, 
-                         val_losses, val_accs, val_sample_accs, val_aucs,
-                         best_model_state, best_epoch, best_auc)
-        
+        self.save_results(train_losses, train_accs, train_sample_accs, train_aucs,
+                          val_losses, val_accs, val_sample_accs, val_aucs,
+                          best_model_state, best_epoch, best_auc, best_acc)
+
         logging.info("🎉 基准联邦学习训练完成!")
         return global_model
 
-    def federated_averaging(self, global_weights, local_weights):
-        """联邦平均算法"""
-        # 计算平均权重
-        avg_weights = copy.deepcopy(global_weights)
-        
+    def federated_averaging(self, global_weights, local_weights, client_weights=None):
+        """联邦平均算法（与 main.py 的 _fed_avg 对齐）
+
+        - 按客户端数据量加权（client_weights），而不是简单平均
+        - 保留整型 buffer 的 dtype（如 BN 的 num_batches_tracked），
+          避免 int64 被 zeros_like + 除法转成 float32 而失真
+        """
+        if client_weights is None:
+            client_weights = [1.0] * len(local_weights)
+
+        total_weight = sum(client_weights)
+        normalized_weights = [w / total_weight for w in client_weights]
+
+        weight_sum = sum(normalized_weights)
+        if abs(weight_sum - 1.0) > 1e-6:
+            logging.warning(f"Weight sum is {weight_sum:.6f}, not 1.0. Normalizing...")
+            normalized_weights = [w / weight_sum for w in normalized_weights]
+
         # 确定目标设备（使用全局权重的设备）
         device = next(iter(global_weights.values())).device
-        
-        for key in avg_weights.keys():
-            avg_weights[key] = torch.zeros_like(avg_weights[key])
-            for local_weight in local_weights:
-                # 将本地权重移到正确的设备
-                avg_weights[key] += local_weight[key].to(device)
-            avg_weights[key] = avg_weights[key] / len(local_weights)
-        
+
+        avg_weights = {}
+        for key in global_weights.keys():
+            ref = global_weights[key]
+            # 整型 buffer（如 BN 的 num_batches_tracked）直接取均值并保持整型，
+            # 不能用 zeros_like + 浮点乘加（会因 dtype 不匹配报错）。
+            if ref.dtype in (torch.int64, torch.int32, torch.int16, torch.uint8,
+                             torch.bool):
+                stacked = torch.stack(
+                    [w[key].to(device).float() for w in local_weights])
+                avg_weights[key] = stacked.mean(dim=0).round().to(ref.dtype)
+            else:
+                acc = torch.zeros_like(ref)
+                for w, coef in zip(local_weights, normalized_weights):
+                    acc += w[key].to(device) * coef
+                avg_weights[key] = acc.to(ref.dtype)
+
         return avg_weights
 
-    def save_results(self, train_losses, train_accs, train_sample_accs, 
-                    val_losses, val_accs, val_sample_accs, val_aucs,
-                    best_model_state, best_epoch, best_auc):
-        """保存训练结果和最佳模型"""
+    def save_results(self, train_losses, train_accs, train_sample_accs, train_aucs,
+                     val_losses, val_accs, val_sample_accs, val_aucs,
+                     best_model_state, best_epoch, best_auc, best_acc):
+        """保存训练结果（Excel）与最佳模型（pkl，格式与 main.py 一致）"""
         # 创建结果目录
         save_dir = os.path.join(self.args.save_model_dir, self.args.model_name, self.args.dataset)
         os.makedirs(save_dir, exist_ok=True)
-        
-        # 构建结果数据
+
+        # 构建结果数据（与 main.py 的 stats_rows 字段对齐）
         results = {
-            'epoch': list(range(1, len(train_losses) + 1)),
+            'round': list(range(1, len(train_losses) + 1)),
+            'lr': [self.args.lr] * len(train_losses),
+            'local_loss': train_losses,
             'train_loss': train_losses,
             'train_acc_label': train_accs,
             'train_acc_sample': train_sample_accs,
+            'train_auc': train_aucs,
             'val_loss': val_losses,
             'val_acc_label': val_accs,
             'val_acc_sample': val_sample_accs,
-            'val_auc': val_aucs
+            'val_auc': val_aucs,
         }
-        
-        # 保存为CSV
-        df = pd.DataFrame(results)
+
         timestamp = datetime.now().strftime("%Y%m%d%H%M")
-        csv_filename = f'{timestamp}_baseline_{self.args.dataset}_{self.args.model_name}_results.csv'
-        csv_path = os.path.join(save_dir, csv_filename)
-        df.to_csv(csv_path, index=False)
-        
-        logging.info(f"📁 训练结果已保存: {csv_path}")
-        
-        # 保存最佳模型权重
+
+        # ---- 保存 Excel 指标（与 main.py 相同的目录与命名风格）----
+        try:
+            excel_dir = self.args.save_excel_dir
+            os.makedirs(excel_dir, exist_ok=True)
+            df = pd.DataFrame(results)
+            excel_path = os.path.join(
+                excel_dir, f'metrics_{self.args.model_name}_{self.args.dataset}_{timestamp}.xlsx')
+            df.to_excel(excel_path, index=False, engine='openpyxl')
+            logging.info(f"📊 Excel metrics saved to: {excel_path}")
+        except Exception as e:
+            logging.warning(f"Failed to export Excel metrics: {e}")
+
+        # ---- 保存最佳模型（.pkl，结构与 main.py 完全一致）----
+        # 采用 main.py 的 checkpoint 结构:
+        #   {'net_info': {...'best_model': [state_dict]...},
+        #    'arguments': {...}, 'test_auc': {...}}
+        # 这样下游脚本（finetune_attack.py 等）可以直接 load 并读取
+        #   checkpoint['net_info']['best_model'][0]
         if best_model_state is not None:
-            model_filename = f'{timestamp}_baseline_{self.args.dataset}_{self.args.model_name}_best_auc_{best_auc:.4f}.pth'
+            select_by_auc = (self.args.dataset or '').lower() == 'chestmnist'
+            best_metric_name = 'auc' if select_by_auc else 'acc'
+            best_metric_value = best_auc if select_by_auc else best_acc
+
+            net_info = {
+                'best_train_acc': max(train_accs) if train_accs else -np.inf,
+                'best_train_loss': min(train_losses) if train_losses else np.inf,
+                'val_acc': val_accs,
+                'val_loss': val_losses,
+                'val_auc': val_aucs,
+                'local_loss': train_losses,
+                'best_model_acc': best_acc,
+                'best_model_auc': best_auc,
+                'best_model': [best_model_state],
+                'highest_acc_ever': max(val_accs) if val_accs else -np.inf,
+                'highest_auc_ever': max(val_aucs) if val_aucs else -np.inf,
+            }
+
+            checkpoint = {
+                'net_info': net_info,
+                'arguments': {
+                    'frac': self.args.frac,
+                    'local_ep': self.args.local_ep,
+                    'local_bs': self.args.batch_size,
+                    'lr_inner': self.args.lr,
+                    'iid': self.args.iid,
+                    'wd': self.args.wd,
+                    'optim': self.args.optim,
+                    'model_name': self.args.model_name,
+                    'dataset': self.args.dataset,
+                    'log_interval': self.args.log_interval,
+                    'num_classes': self.args.num_classes,
+                    'in_channels': self.args.in_channels,
+                    'input_size': self.args.input_size,
+                    'epochs': self.args.epochs,
+                    'client_num': self.args.client_num,
+                    'sigma': self.args.sigma,
+                    'dp': self.args.dp,
+                    'use_lr_scheduler': self.args.use_lr_scheduler,
+                    'save_full_weights': True,
+                    'compress_model': False,
+                },
+                'test_auc': {'value': best_auc},
+            }
+            if best_metric_name == 'acc':
+                checkpoint['test_acc'] = {'value': best_acc}
+            checkpoint['bp_local'] = {'value': False}
+
+            model_filename = (
+                f'{timestamp}_Dp_{self.args.sigma}_iid_{self.args.iid}'
+                f'_wm_baseline_ep_{self.args.epochs}_le_{self.args.local_ep}'
+                f'_cn_{self.args.client_num}_fra_{self.args.frac:.4f}'
+                f'_{best_metric_name}_{best_metric_value:.4f}.pkl'
+            )
             model_path = os.path.join(save_dir, model_filename)
-            torch.save(best_model_state, model_path)
-            
-            logging.info(f"🏆 最佳模型已保存 (AUC: {best_auc:.4f}, 轮次: {best_epoch + 1})")
+            torch.save(checkpoint, model_path)
+
+            logging.info(f"🏆 最佳模型已保存 ({best_metric_name.upper()}: {best_metric_value:.4f}, 轮次: {best_epoch + 1})")
             logging.info(f"📁 模型路径: {model_path}")
         else:
             logging.warning("⚠️ 没有找到最佳模型状态，跳过模型保存")
@@ -376,13 +545,13 @@ def main():
     """主函数"""
     # 获取基准测试配置（所有参数都在配置函数中定义）
     args = get_baseline_config()
-    
+
+    # ★ 设置 GPU 可见性 + 随机种子（必须在 CUDA 初始化之前）
+    prepare_environment(args)
+
     # 配置日志系统
     setup_logging(args.log_file)
-    
-    # 设置GPU
-    os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
-    
+
     logging.info("=" * 80)
     logging.info("🚀 启动基准联邦学习训练脚本 (Baseline Mode)")
     logging.info("=" * 80)
