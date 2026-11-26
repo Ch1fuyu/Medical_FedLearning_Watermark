@@ -18,6 +18,7 @@ ChestMNIST 为 NIH ChestX-ray14 的 14 类多标签数据集：
     14 Hernia              疝气
 
 柱子的颜色按出现频率分三档（高/中/低频）着色，并在右上角给出图例。
+X 轴每个病灶标签前带序号（1~14，按柱子的排序位置编号）。
 
 用法:
     python utils/plot_chestmnist_label_pos.py
@@ -149,10 +150,10 @@ def plot(counts, out_path, split="all", sort_by_count=True):
                 color="black", zorder=4)
 
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=12)
-    xlabel = ("Label (sorted by number of positive samples)" if sort_by_count
-              else "Label")
-    ax.set_xlabel(xlabel, fontsize=13)
+    # X 轴标签: 在每个病灶名称前加上序号（1~14，按柱子的排序位置编号）
+    tick_labels = [f"{i}. {name}" for i, name in enumerate(labels, start=1)]
+    ax.set_xticklabels(tick_labels, rotation=45, ha="right", fontsize=12)
+    ax.set_xlabel("Label", fontsize=13)
     ax.set_ylabel("Number of positive samples", fontsize=13)
     ax.set_ylim(0, max(counts) * 1.12)
     ax.tick_params(axis="both", labelsize=11)
