@@ -49,9 +49,49 @@ def test_autoencoder_mse(autoencoder, test_loader, device: str = 'cuda'):
     return avg_mse
 
 
+def resolve_tau(perf_before: float,
+                perf_fail_ratio: float = 0.5,
+                fixed_tau: Optional[float] = None,
+                tau_abs: float = 0.0) -> float:
+    """
+    统一解析阈值 τ 的取值规则。
+
+    优先级：
+    1. `fixed_tau` 显式给定 → 直接使用（调用方已算好）
+    2. 否则按相对阈值计算：`tau = perf_before * perf_fail_ratio`
+    3. 再与绝对下限 `tau_abs` 取较大者：`tau = max(tau, tau_abs)`
+
+    绝对下限的作用：当 `perf_before` 极小时（例如自编码器收敛得很好，
+    重建 MSE 接近 0），纯相对阈值会把 τ 压到不合理的量级，导致同样大小的
+    水印漂移被放大成巨大的 ΔPCC。加上下限后，ΔPCC 的尺度在
+    不同数据集 / 不同机器之间才具备可比性。
+
+    Args:
+        perf_before: 基准（原始模型重建自编码器）的 MSE
+        perf_fail_ratio: 相对容忍度，`perf_fail_ratio=0.5` 表示容忍 50% 的性能退化
+        fixed_tau: 显式指定的阈值，若不为 None 则优先生效
+        tau_abs: 阈值的绝对下限
+
+    Returns:
+        float: 阈值 τ（>= 0）
+    """
+    if fixed_tau is not None:
+        tau = float(fixed_tau)
+    else:
+        tau = perf_before * perf_fail_ratio
+
+    if tau < 0:
+        tau = 0.0
+    if tau_abs and tau < tau_abs:
+        tau = float(tau_abs)
+
+    return tau
+
+
 def evaluate_delta_pcc(original_model_state, current_model_state, reconstructor, 
-                      test_loader, device: str = 'cuda', perf_fail_ratio: float = 0.1, 
-                      fixed_tau: Optional[float] = None, model=None):
+                      test_loader, device: str = 'cuda', perf_fail_ratio: float = 0.5, 
+                      fixed_tau: Optional[float] = None, model=None,
+                      tau_abs: float = 0.0):
     """
     评估ΔPCC（性能变化百分比）- 统一版本
     
@@ -63,9 +103,10 @@ def evaluate_delta_pcc(original_model_state, current_model_state, reconstructor,
         reconstructor: 水印重建器实例
         test_loader: MNIST测试数据加载器
         device: 设备类型
-        perf_fail_ratio: 失效性能比例（仅在fixed_tau为None时使用）
+        perf_fail_ratio: 相对容忍度（仅在 fixed_tau 为 None 时使用）
         fixed_tau: 固定阈值τ（如果提供，则使用此值而不是动态计算）
         model: 模型对象（可选），用于确保参数顺序一致性
+        tau_abs: 阈值的绝对下限（防止 perf_before 极小时 τ 过小）
         
     Returns:
         dict: 包含ΔPCC评估结果的字典，如果失败返回None
@@ -84,15 +125,10 @@ def evaluate_delta_pcc(original_model_state, current_model_state, reconstructor,
         perf_before = test_autoencoder_mse(original_reconstructed_autoencoder, test_loader, device)
         
         # 3. 计算阈值τ和失效性能
-        if fixed_tau is not None:
-            # 使用固定阈值
-            tau = fixed_tau
-            perf_fail = perf_before + tau
-        else:
-            # 使用动态阈值计算
-            # 对于MSE损失，性能下降意味着损失增加，所以失效性能应该比基准性能大
-            perf_fail = perf_before * (1 + perf_fail_ratio)
-            tau = perf_fail - perf_before
+        #    统一走 resolve_tau，保证「容忍度」参数真正生效
+        tau = resolve_tau(perf_before, perf_fail_ratio, fixed_tau, tau_abs)
+        # 对于MSE损失，性能下降意味着损失增加，所以失效性能应该比基准性能大
+        perf_fail = perf_before + tau
         
         # 4. 从当前模型重建自编码器
         current_reconstructed_autoencoder = reconstructor.reconstruct_autoencoder_from_all_clients(
@@ -140,7 +176,8 @@ def evaluate_delta_pcc(original_model_state, current_model_state, reconstructor,
 
 
 def calculate_fixed_tau(original_model_state, reconstructor, test_loader, 
-                       device: str = 'cuda', perf_fail_ratio: float = 0.1, model=None):
+                       device: str = 'cuda', perf_fail_ratio: float = 0.5, model=None,
+                       tau_abs: float = 0.0):
     """
     计算固定阈值τ（基于原始模型）
     
@@ -149,8 +186,9 @@ def calculate_fixed_tau(original_model_state, reconstructor, test_loader,
         reconstructor: 水印重建器实例
         test_loader: MNIST测试数据加载器
         device: 设备类型
-        perf_fail_ratio: 失效性能比例
+        perf_fail_ratio: 相对容忍度
         model: 模型对象（可选），用于确保参数顺序一致性
+        tau_abs: 阈值的绝对下限（防止 perf_before 极小时 τ 过小）
         
     Returns:
         float: 固定阈值τ，如果计算失败返回None
@@ -168,11 +206,11 @@ def calculate_fixed_tau(original_model_state, reconstructor, test_loader,
         # 测试基准性能
         perf_before = test_autoencoder_mse(original_reconstructed_autoencoder, test_loader, device)
         
-        # 计算固定阈值
-        perf_fail = perf_before * (1 + perf_fail_ratio)
-        fixed_tau = perf_fail - perf_before
+        # 计算固定阈值（与 evaluate_delta_pcc 共用同一套规则）
+        fixed_tau = resolve_tau(perf_before, perf_fail_ratio, fixed_tau=None, tau_abs=tau_abs)
         
-        print(f"✓ 固定阈值τ={fixed_tau:.6f} (基准性能={perf_before:.6f})")
+        print(f"✓ 固定阈值τ={fixed_tau:.6f} "
+              f"(基准性能={perf_before:.6f}, 容忍度={perf_fail_ratio}, 绝对下限={tau_abs})")
         return fixed_tau
         
     except Exception as e:

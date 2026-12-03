@@ -604,12 +604,17 @@ def main():
         reconstructor.set_model(model)
         
         # ==================== 水印检测容忍度设置 ====================
-        PERF_FAIL_RATIO = 0.3
+        PERF_FAIL_RATIO = 0.5
+        # 阈值绝对下限（防止 perf_before 极小时 τ 过小，导致 ΔPCC 跨数据集不可比）
+        TAU_ABS = 0.01
         # =========================================================
-        print(f"水印检测容忍度设置: {PERF_FAIL_RATIO}")
+        print(f"水印检测容忍度设置: {PERF_FAIL_RATIO} (绝对下限 τ_abs={TAU_ABS})")
         # 计算固定阈值τ（基于原始未剪枝模型）
         print("计算固定阈值τ...")
-        fixed_tau = calculate_fixed_tau(model.state_dict(), reconstructor, test_loader, device, perf_fail_ratio=PERF_FAIL_RATIO)
+        fixed_tau = calculate_fixed_tau(
+            model.state_dict(), reconstructor, test_loader, device,
+            perf_fail_ratio=PERF_FAIL_RATIO, model=model, tau_abs=TAU_ABS
+        )
         if fixed_tau is None:
             print("❌ 无法计算固定阈值，将使用动态阈值")
         
@@ -645,7 +650,8 @@ def main():
             # 必须传递 model 对象以确保参数顺序与密钥矩阵生成时一致
             delta_pcc_result = evaluate_delta_pcc(
                 model.state_dict(), pruned_model.state_dict(), reconstructor, test_loader, device,
-                perf_fail_ratio=PERF_FAIL_RATIO, fixed_tau=fixed_tau, model=pruned_model
+                perf_fail_ratio=PERF_FAIL_RATIO, fixed_tau=fixed_tau, model=pruned_model,
+                tau_abs=TAU_ABS
             )
 
             # 评估水印区域相似度 sim（剪枝后的水印区域 vs 剪枝前的原始水印区域）

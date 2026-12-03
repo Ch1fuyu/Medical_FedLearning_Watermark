@@ -547,13 +547,14 @@ class WatermarkReconstructor:
         
         return infringement_criteria
     
-    def setup_deltapcc_evaluation(self, ds_loader, perf_fail_ratio: float = 0.1):
+    def setup_deltapcc_evaluation(self, ds_loader, perf_fail_ratio: float = 0.5, tau_abs: float = 0.0):
         """
         设置ΔPCC评估参数
         
         Args:
             ds_loader: 专用数据集加载器 (Ds)
             perf_fail_ratio: 失效性能比例（相对于基准性能的倍数）
+            tau_abs: 阈值绝对下限（防止 perf_before 极小时 τ 过小）
         """
         self.ds_loader = ds_loader
         
@@ -564,8 +565,9 @@ class WatermarkReconstructor:
         )['mse']
         
         # 使用相对阈值计算方式（与剪枝攻击一致）
-        self.perf_fail = self.perf_before * (1 + perf_fail_ratio)
-        self.tau = self.perf_fail - self.perf_before
+        from utils.delta_pcc_utils import resolve_tau
+        self.tau = resolve_tau(self.perf_before, perf_fail_ratio, fixed_tau=None, tau_abs=tau_abs)
+        self.perf_fail = self.perf_before + self.tau
         
         print(f"ΔPCC评估参数设置完成:")
         print(f"  基准性能 (perf_before): {self.perf_before:.6f}")
@@ -864,7 +866,7 @@ def test_watermark_reconstruction(key_matrix_dir=None, autoencoder_weights_dir=N
     
     # 设置ΔPCC评估参数
     print("设置ΔPCC评估参数...")
-    reconstructor.setup_deltapcc_evaluation(test_loader, perf_fail_ratio=0.1)
+    reconstructor.setup_deltapcc_evaluation(test_loader, perf_fail_ratio=0.5)
     
     # 模拟一个水印模型（这里使用随机参数）
     print("创建模拟水印模型...")
@@ -939,7 +941,7 @@ def test_deltapcc_batch_evaluation():
     test_loader = create_test_loader_for_autoencoder()
     
     # 设置ΔPCC评估参数
-    reconstructor.setup_deltapcc_evaluation(test_loader, perf_fail_ratio=0.1)
+    reconstructor.setup_deltapcc_evaluation(test_loader, perf_fail_ratio=0.5)
     
     # 创建多个模拟模型
     print("创建多个模拟水印模型...")

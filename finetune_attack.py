@@ -446,7 +446,8 @@ def load_main_task_model(model_path: str, device: str = 'cuda'):
 def finetune_model(model, train_loader, test_loader, epochs: int, lr: float = 0.001,
                    device: str = 'cuda', eval_interval: int = 10, pcc_interval: int = 10,
                    reconstructor=None, original_model_state=None, mnist_test_loader=None, fixed_tau=None,
-                   optimizer_type: str = 'adam', dataset_type: str = 'chestmnist'):
+                   optimizer_type: str = 'adam', dataset_type: str = 'chestmnist',
+                   perf_fail_ratio: float = 0.5, tau_abs: float = 0.0):
     """
     对模型进行微调训练（精简输出）
     
@@ -462,7 +463,9 @@ def finetune_model(model, train_loader, test_loader, epochs: int, lr: float = 0.
         reconstructor: 水印重建器
         original_model_state: 原始模型状态
         mnist_test_loader: MNIST测试数据加载器
-        fixed_tau: 固定阈值τ
+        fixed_tau: 固定阈值τ（由调用方按统一的容忍度预计算）
+        perf_fail_ratio: 相对容忍度（fixed_tau 为 None 时才生效）
+        tau_abs: 阈值绝对下限
     """
     from tqdm import tqdm    # 根据optimizer_type参数选择优化器
     if optimizer_type.lower() == 'sgd':
@@ -589,7 +592,9 @@ def finetune_model(model, train_loader, test_loader, epochs: int, lr: float = 0.
                 with torch.no_grad():
                     delta_pcc_result = evaluate_delta_pcc(
                         original_model_state, model_states[-1], reconstructor,
-                        mnist_test_loader, device, perf_fail_ratio=0.1, fixed_tau=fixed_tau, model=model
+                        mnist_test_loader, device,
+                        perf_fail_ratio=perf_fail_ratio, fixed_tau=fixed_tau,
+                        model=model, tau_abs=tau_abs
                     )
             
             # 打印ΔPCC结果
@@ -928,6 +933,14 @@ def main():
                        help='微调训练集占原测试集的比例（默认0.8，即8:2划分）')
     parser.add_argument('--split_seed', type=int, default=42,
                        help='数据集划分随机种子（保证可复现）')
+    parser.add_argument('--perf_fail_ratio', type=float, default=0.5,
+                       help='水印检测容忍度：允许自编码器重建性能退化的相对比例。'
+                            'τ = max(perf_before * 该值, --tau_abs)。'
+                            '取值越大 -> 容忍度越高 -> ΔPCC 越小 -> 越容易判为「不侵权」')
+    parser.add_argument('--tau_abs', type=float, default=0.01,
+                       help='阈值 τ 的绝对下限（MSE 绝对量）。'
+                            '防止 perf_before 极小时纯相对阈值把 τ 压得过小，'
+                            '导致 ΔPCC 在不同数据集/机器间不可比。默认 0.01')
 
     # 解析命令行参数
     cmd_args = parser.parse_args()
@@ -946,6 +959,8 @@ def main():
     args.save_mode = cmd_args.save_mode
     args.finetune_split_ratio = cmd_args.finetune_split_ratio
     args.split_seed = cmd_args.split_seed
+    args.perf_fail_ratio = cmd_args.perf_fail_ratio
+    args.tau_abs = cmd_args.tau_abs
     
     # 固定密钥矩阵路径（基于项目根目录，兼容从任意目录运行）
     KEY_MATRIX_BASE_DIR = os.path.join(PROJECT_ROOT, 'save', 'key_matrix')
@@ -993,6 +1008,8 @@ def main():
     print(f"  - 数据划分: 仅使用原测试集，按 {args.finetune_split_ratio:.0%}:{1-args.finetune_split_ratio:.0%} 划分为微调训练/评估集 (seed={args.split_seed})")
     print(f"  - 密钥矩阵路径: {key_matrix_dir}")
     print(f"  - 自编码器路径: {autoencoder_dir}")
+    print(f"  - 水印检测容忍度 (--perf_fail_ratio): {args.perf_fail_ratio}")
+    print(f"  - 阈值绝对下限 (--tau_abs): {args.tau_abs}")
     print("-" * 60)
 
     # 加载数据
@@ -1040,7 +1057,11 @@ def main():
     print("预计算固定阈值τ...")
     fixed_tau = None
     if reconstructor and original_model_state and mnist_test_loader:
-        fixed_tau = calculate_fixed_tau(original_model_state, reconstructor, mnist_test_loader, device, perf_fail_ratio=0.05, model=model)
+        fixed_tau = calculate_fixed_tau(
+            original_model_state, reconstructor, mnist_test_loader, device,
+            perf_fail_ratio=args.perf_fail_ratio, model=model,
+            tau_abs=args.tau_abs
+        )
         if fixed_tau is None:
             print("❌ 无法计算固定阈值，将使用动态阈值")
         else:
@@ -1125,15 +1146,18 @@ def main():
         print(f"📊 {dataset_type.upper()}多分类任务 - 准确率为主要指标，AUC为参考指标")
     
     # ==================== 水印检测容忍度设置 ====================
-    PERF_FAIL_RATIO = 0.5
+    # 容忍度统一来自 --perf_fail_ratio（默认 0.5），已在预计算 τ 时生效。
+    # 这里仅作展示；不要再引入独立的常量，否则会与 fixed_tau 的来源脱节。
+    PERF_FAIL_RATIO = args.perf_fail_ratio
     # =========================================================
-    print(f"水印检测容忍度设置: {PERF_FAIL_RATIO}")
+    print(f"水印检测容忍度设置: {PERF_FAIL_RATIO} (绝对下限 τ_abs={args.tau_abs})")
     
     # 进行ΔPCC评估
     # 必须传递 model 对象以确保参数顺序与密钥矩阵生成时一致
     delta_pcc_result_0 = evaluate_delta_pcc(
         original_model_state, original_model_state, reconstructor,
-        mnist_test_loader, device, perf_fail_ratio=PERF_FAIL_RATIO, fixed_tau=fixed_tau, model=model
+        mnist_test_loader, device, perf_fail_ratio=PERF_FAIL_RATIO,
+        fixed_tau=fixed_tau, model=model, tau_abs=args.tau_abs
     )
     
     # 创建第0轮的结果记录
@@ -1164,7 +1188,8 @@ def main():
         device=device, eval_interval=eval_interval, pcc_interval=pcc_interval,
         reconstructor=reconstructor, original_model_state=original_model_state,
         mnist_test_loader=mnist_test_loader, fixed_tau=fixed_tau,
-        optimizer_type=optimizer_type, dataset_type=dataset_type
+        optimizer_type=optimizer_type, dataset_type=dataset_type,
+        perf_fail_ratio=args.perf_fail_ratio, tau_abs=args.tau_abs
     )
 
     # 微调训练已完成，ΔPCC和侵权判断已在训练过程中评估

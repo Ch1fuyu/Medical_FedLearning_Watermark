@@ -58,9 +58,9 @@ def main():
 
     # ΔPCC 与 sim 共存的检查
     fixed_tau = calculate_fixed_tau(model.state_dict(), reconstructor, test_loader, device,
-                                    perf_fail_ratio=0.3, model=model)
+                                    perf_fail_ratio=0.5, model=model)
     d = evaluate_delta_pcc(model.state_dict(), model.state_dict(), reconstructor, test_loader,
-                            device, perf_fail_ratio=0.3, fixed_tau=fixed_tau, model=model)
+                            device, perf_fail_ratio=0.5, fixed_tau=fixed_tau, model=model)
     print(f"  ΔPCC(自身)= {d['delta_pcc']:.6f}, 侵权: {d['result_text']}")
     assert 'delta_pcc' in d and 'perf_before' in d
     print('✅ 端到端冒烟测试通过')
