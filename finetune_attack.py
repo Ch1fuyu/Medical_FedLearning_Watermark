@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from torchvision import datasets, transforms
 
 # Windows多进程兼容性处理
@@ -163,12 +163,36 @@ def load_mnist_test_data(batch_size: int = 128, data_dir: str = './data'):
     return test_loader
 
 
-def load_chestmnist_data(data_root: str = './data'):
+def split_dataset_indices(num_samples: int, train_ratio: float = 0.8, seed: int = 42):
+    """
+    将数据集索引按比例随机划分为微调训练/微调评估两部分
+
+    Args:
+        num_samples: 数据集样本总数
+        train_ratio: 训练集占比（默认0.8，即8:2划分）
+        seed: 随机种子，保证可复现
+
+    Returns:
+        (train_indices, eval_indices)
+    """
+    import random
+    indices = list(range(num_samples))
+    random.Random(seed).shuffle(indices)
+    n_train = int(num_samples * train_ratio)
+    return indices[:n_train], indices[n_train:]
+
+
+def load_chestmnist_data(data_root: str = './data', batch_size: int = 128, seed: int = 42, train_ratio: float = 0.8):
     """
     加载ChestMNIST数据集用于微调训练
 
+    微调攻击只使用ChestMNIST的测试集，再按8:2划分为微调训练集与微调评估集，
+    保证微调阶段完全不接触原训练集数据。
+
     Args:
         data_root: 数据根目录
+        batch_size: 批次大小
+        seed: 划分随机种子
 
     Returns:
         训练和测试数据加载器
@@ -186,26 +210,40 @@ def load_chestmnist_data(data_root: str = './data'):
         normalize,
     ])
 
-    # 加载ChestMNIST数据集
+    # 加载ChestMNIST数据集（只取test划分）
     dataset_path = os.path.join(data_root, 'chestmnist.npz')
     if not os.path.exists(dataset_path):
         raise FileNotFoundError(f"ChestMNIST数据集文件不存在: {dataset_path}")
 
-    train_set = LocalChestMNISTDataset(dataset_path, split='train', transform=transform_train)
-    test_set = LocalChestMNISTDataset(dataset_path, split='test', transform=transform_test)
+    # 建立两份测试集实例，仅 transform 不同（训练用增广，评估不用）
+    test_set_aug = LocalChestMNISTDataset(dataset_path, split='test', transform=transform_train)
+    test_set_raw = LocalChestMNISTDataset(dataset_path, split='test', transform=transform_test)
 
-    print(f"✓ 已加载ChestMNIST数据集 - 训练集: {len(train_set)}, 测试集: {len(test_set)}")
+    # 按8:2划分索引
+    train_indices, eval_indices = split_dataset_indices(len(test_set_raw), train_ratio=train_ratio, seed=seed)
 
-    return train_set, test_set
+    train_subset = Subset(test_set_aug, train_indices)
+    eval_subset = Subset(test_set_raw, eval_indices)
+
+    train_loader = create_safe_dataloader(train_subset, batch_size=batch_size, shuffle=True)
+    test_loader = create_safe_dataloader(eval_subset, batch_size=batch_size * 2, shuffle=False)
+
+    print(f"✓ 已加载ChestMNIST测试集并按8:2划分 - "
+          f"微调训练集: {len(train_subset)}, 微调评估集: {len(eval_subset)}")
+
+    return train_loader, test_loader
 
 
-def load_cifar10_data(batch_size: int = 128, data_root: str = './data'):
+def load_cifar10_data(batch_size: int = 128, data_root: str = './data', seed: int = 42, train_ratio: float = 0.8):
     """
     加载CIFAR-10数据集用于微调训练
+
+    微调攻击只使用CIFAR-10的测试集，再按8:2划分为微调训练集与微调评估集。
 
     Args:
         batch_size: 批次大小
         data_root: 数据根目录
+        seed: 划分随机种子
 
     Returns:
         训练和测试数据加载器
@@ -223,10 +261,10 @@ def load_cifar10_data(batch_size: int = 128, data_root: str = './data'):
         transforms.Normalize(mean=[0.4914, 0.4822, 0.4465], std=[0.2470, 0.2435, 0.2616])
     ])
 
-    # 加载CIFAR-10数据集
+    # 加载CIFAR-10测试集（train=False），微调阶段只使用测试集数据
     train_dataset = datasets.CIFAR10(
         root=data_root,
-        train=True,
+        train=False,
         download=True,
         transform=transform_train
     )
@@ -238,21 +276,31 @@ def load_cifar10_data(batch_size: int = 128, data_root: str = './data'):
         transform=transform_test
     )
 
-    # 创建数据加载器
-    train_loader = create_safe_dataloader(train_dataset, batch_size=batch_size, shuffle=True)
-    test_loader = create_safe_dataloader(test_dataset, batch_size=batch_size*2, shuffle=False)
+    # 按8:2划分索引
+    train_indices, eval_indices = split_dataset_indices(len(test_dataset), train_ratio=train_ratio, seed=seed)
 
-    print(f"✓ 已加载CIFAR-10数据集: 训练集 {len(train_dataset)} 个样本, 测试集 {len(test_dataset)} 个样本")
+    train_subset = Subset(train_dataset, train_indices)
+    eval_subset = Subset(test_dataset, eval_indices)
+
+    # 创建数据加载器
+    train_loader = create_safe_dataloader(train_subset, batch_size=batch_size, shuffle=True)
+    test_loader = create_safe_dataloader(eval_subset, batch_size=batch_size*2, shuffle=False)
+
+    print(f"✓ 已加载CIFAR-10测试集并按8:2划分 - "
+          f"微调训练集: {len(train_subset)}, 微调评估集: {len(eval_subset)}")
     return train_loader, test_loader
 
 
-def load_cifar100_data(batch_size: int = 128, data_root: str = './data'):
+def load_cifar100_data(batch_size: int = 128, data_root: str = './data', seed: int = 42, train_ratio: float = 0.8):
     """
     加载CIFAR-100数据集用于微调训练
+
+    微调攻击只使用CIFAR-100的测试集，再按8:2划分为微调训练集与微调评估集。
 
     Args:
         batch_size: 批次大小
         data_root: 数据根目录
+        seed: 划分随机种子
 
     Returns:
         训练和测试数据加载器
@@ -270,10 +318,10 @@ def load_cifar100_data(batch_size: int = 128, data_root: str = './data'):
         transforms.Normalize(mean=[0.5071, 0.4867, 0.4408], std=[0.2675, 0.2565, 0.2761])
     ])
 
-    # 加载CIFAR-100数据集
+    # 加载CIFAR-100测试集（train=False），微调阶段只使用测试集数据
     train_dataset = datasets.CIFAR100(
         root=data_root,
-        train=True,
+        train=False,
         download=True,
         transform=transform_train
     )
@@ -285,11 +333,18 @@ def load_cifar100_data(batch_size: int = 128, data_root: str = './data'):
         transform=transform_test
     )
 
-    # 创建数据加载器
-    train_loader = create_safe_dataloader(train_dataset, batch_size=batch_size, shuffle=True)
-    test_loader = create_safe_dataloader(test_dataset, batch_size=batch_size*2, shuffle=False)
+    # 按8:2划分索引
+    train_indices, eval_indices = split_dataset_indices(len(test_dataset), train_ratio=train_ratio, seed=seed)
 
-    print(f"✓ 已加载CIFAR-100数据集: 训练集 {len(train_dataset)} 个样本, 测试集 {len(test_dataset)} 个样本")
+    train_subset = Subset(train_dataset, train_indices)
+    eval_subset = Subset(test_dataset, eval_indices)
+
+    # 创建数据加载器
+    train_loader = create_safe_dataloader(train_subset, batch_size=batch_size, shuffle=True)
+    test_loader = create_safe_dataloader(eval_subset, batch_size=batch_size*2, shuffle=False)
+
+    print(f"✓ 已加载CIFAR-100测试集并按8:2划分 - "
+          f"微调训练集: {len(train_subset)}, 微调评估集: {len(eval_subset)}")
     return train_loader, test_loader
 
 
@@ -869,6 +924,10 @@ def main():
     parser.add_argument('--save_mode', type=str, default='paper',
                        choices=['all', 'paper', 'full'],
                        help='保存模式: all(完整+论文数据), paper(仅论文数据,默认), full(仅完整结果)')
+    parser.add_argument('--finetune_split_ratio', type=float, default=0.8,
+                       help='微调训练集占原测试集的比例（默认0.8，即8:2划分）')
+    parser.add_argument('--split_seed', type=int, default=42,
+                       help='数据集划分随机种子（保证可复现）')
 
     # 解析命令行参数
     cmd_args = parser.parse_args()
@@ -885,6 +944,8 @@ def main():
     args.optimizer = cmd_args.optimizer if cmd_args.optimizer is not None else (base_args.optim if base_args else 'adam')
     args.dataset = cmd_args.dataset
     args.save_mode = cmd_args.save_mode
+    args.finetune_split_ratio = cmd_args.finetune_split_ratio
+    args.split_seed = cmd_args.split_seed
     
     # 固定密钥矩阵路径（基于项目根目录，兼容从任意目录运行）
     KEY_MATRIX_BASE_DIR = os.path.join(PROJECT_ROOT, 'save', 'key_matrix')
@@ -929,6 +990,7 @@ def main():
     print(f"  - 模型类型: {args.model_type}")
     print(f"  - 客户端数量: {args.client_num}")
     print(f"  - 数据集: {args.dataset}")
+    print(f"  - 数据划分: 仅使用原测试集，按 {args.finetune_split_ratio:.0%}:{1-args.finetune_split_ratio:.0%} 划分为微调训练/评估集 (seed={args.split_seed})")
     print(f"  - 密钥矩阵路径: {key_matrix_dir}")
     print(f"  - 自编码器路径: {autoencoder_dir}")
     print("-" * 60)
@@ -941,17 +1003,18 @@ def main():
     
     # 根据数据集类型加载相应的数据
     if dataset == 'cifar10':
-        train_loader, test_loader = load_cifar10_data(batch_size=batch_size, data_root=args.data_root)
+        train_loader, test_loader = load_cifar10_data(batch_size=batch_size, data_root=args.data_root,
+                                                      seed=args.split_seed, train_ratio=args.finetune_split_ratio)
         mnist_test_loader = load_mnist_test_data(batch_size=128, data_dir=args.data_root)
     elif dataset == 'cifar100':
         print("使用CIFAR-100数据集进行微调攻击实验")
-        train_loader, test_loader = load_cifar100_data(batch_size=batch_size, data_root=args.data_root)
+        train_loader, test_loader = load_cifar100_data(batch_size=batch_size, data_root=args.data_root,
+                                                       seed=args.split_seed, train_ratio=args.finetune_split_ratio)
         dataset_type = 'cifar100'
         mnist_test_loader = load_mnist_test_data(batch_size=128, data_dir=args.data_root)
     elif dataset == 'chestmnist':
-        train_set, test_set = load_chestmnist_data(data_root=args.data_root)
-        train_loader = create_safe_dataloader(train_set, batch_size=batch_size, shuffle=True)
-        test_loader = create_safe_dataloader(test_set, batch_size=batch_size, shuffle=False)
+        train_loader, test_loader = load_chestmnist_data(data_root=args.data_root, batch_size=batch_size,
+                                                        seed=args.split_seed, train_ratio=args.finetune_split_ratio)
         mnist_test_loader = load_mnist_test_data(batch_size=128, data_dir=args.data_root)
     else:
         print(f"❌ 不支持的数据集: {dataset}")
