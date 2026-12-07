@@ -8,13 +8,22 @@
 
 遍历维度
 --------
-每个维度（DATASETS / MODELS / CLIENT_NUMS / GRAD_TARGET_RATIOS）都会与其他维度
-**笛卡尔积**组合，生成全部实验。要临时关掉某个维度，把对应列表设为 ``None``。
+每个维度（DATASETS / MODELS / CLIENT_NUMS / GRAD_TARGET_RATIOS /
+MALICIOUS_FT_EPOCHS）都会与其他维度**笛卡尔积**组合，生成全部实验。
+要临时关掉某个维度，把对应列表设为 ``None``。
 
-    DATASETS      = ['cifar10', 'cifar100']   -> None 表示不遍历
-    MODELS        = ['alexnet', 'resnet']      -> None 表示不遍历
-    CLIENT_NUMS   = ['5', '10', '20']          -> None 表示不遍历
-    GRAD_TARGET_RATIOS = [...]                 -> None 表示不遍历
+    DATASETS      = ['chestmnist', 'cifar10', 'cifar100'] -> None 表示不遍历
+    MODELS        = ['alexnet', 'resnet']                 -> None 表示不遍历
+    CLIENT_NUMS   = ['5', '10', '20']                     -> None 表示不遍历
+    GRAD_TARGET_RATIOS = [...]                            -> None 表示不遍历
+    MALICIOUS_FT_EPOCHS = [...]                           -> None 表示不遍历
+
+当前配置 (18 个实验)
+---------------------
+    3 数据集 × 2 模型 × 3 客户端数 × 1 攻击强度(ft=50) = 18
+
+``GRAD_TARGET_RATIOS`` 固定为 ``None`` (沿用默认值 0.3),
+``MALICIOUS_FT_EPOCHS`` 固定为 ``[50]``。
 
 watermark_grad_target_ratio 遍历
 --------------------------------
@@ -107,6 +116,13 @@ MAIN_PY_PATH = PROJECT_ROOT / 'main.py'
 BASE_CONFIG = {
     '--optim': 'adam',
     '--lr': '0.001',
+    # 通信轮数 / 本地步长 / 批大小 —— 与 utils/run_baseline_sweep.py 的
+    # BASE_CONFIG 保持一致, 保证水印实验与无水印基线可直接对照。
+    '--epochs': '150',
+    '--local_ep': '2',
+    '--batch_size': '128',
+    '--frac': '1.0',
+    '--patience': '10',
 }
 
 # ---- 实验场景开关 (以恶意攻击为主开关) ----
@@ -134,7 +150,12 @@ BASE_CONFIG = {
 # 等) 仍然不同 —— 那正是攻击要考察的对象, 不是污染。
 #
 # 实验目录名会带上场景标签 (rob / fid), 避免两批结果混在一起。
-EXPERIMENT_MODE = 'fidelity'   # 'robustness' (场景①) 或 'fidelity' (场景②)
+#
+# ★ 本轮实验必须用 'robustness' (场景①)。
+#   'fidelity' 会传 --no_malicious_attack, 而 args.py 里该开关会把
+#   malicious_ft_epochs 强制归 0 并关闭 leak_interval —— 那样 ft=50 的
+#   攻击与全部检测都不会发生, 本轮实验就失去意义了。
+EXPERIMENT_MODE = 'robustness'   # 'robustness' (场景①) 或 'fidelity' (场景②)
 
 # ---- 遍历维度: 水印梯度比例 × 数据集 × 模型 × 客户端数量 ----
 # 注意: BASE_CONFIG 里不再写 '--watermark_grad_target_ratio'，
@@ -146,10 +167,14 @@ EXPERIMENT_MODE = 'fidelity'   # 'robustness' (场景①) 或 'fidelity' (场景
 #   '0.3' -> 默认值
 #   '0.5' -> 弱压制
 #   '0.8' -> 极弱压制（几乎只压制超出部分）
-GRAD_TARGET_RATIOS = ['0.3', '0.5', '0.8']
+#
+# 本轮实验固定 ratio = 0.3 (默认值), 因此该维度不参与遍历:
+# 设为 None -> 沿用 args.py 的默认值 0.3, 实验数 = 3 数据集 × 2 模型
+# × 3 客户端数 × 1 攻击强度 = 18 个实验。
+GRAD_TARGET_RATIOS = None
 
-DATASETS = ['chestmnist']
-MODELS = ['resnet']
+DATASETS = ['chestmnist', 'cifar10', 'cifar100']
+MODELS = ['alexnet', 'resnet']
 CLIENT_NUMS = ['5', '10', '20']
 
 # ---- 遍历维度: 恶意客户端本地微调轮数 (Mode B 攻击强度) ----
@@ -176,13 +201,28 @@ CLIENT_NUMS = ['5', '10', '20']
 # 攻击强度越高, 下发模型里写入的权威水印被冲淡得越彻底, 水印偏差越大,
 # 检测越容易 —— 这一维扫的正是 "攻击强度 与 检测难度" 的关系。
 #
+# 攻击段现在与 finetune_attack.py **严格对齐** (见 utils/attack_phase.py):
+#   - 独立的优化器 (SGD momentum=0.9, wd=1e-4, 由 --attack_optim 控制)
+#   - 纯主任务损失 (BCEWithLogits / CrossEntropy), 不用 FocalLoss
+#   - 不做梯度裁剪, 不走 MultiLoss (既不缩放水印梯度也不写回权威水印)
+#   - 攻击段结束后不加 DP 噪声
+#   - 数据源 = 测试集 8:2 划分的训练部分 (与 finetune_attack.py 一致)
+# 这样 main.py 里算出的 ΔPCC 才能与独立攻击脚本的历史结果直接横向对比。
+#
 # 取值 0 的含义: 恶意客户端**不做任何额外微调**, 行为与诚实客户端完全
 # 等价 —— 即攻击强度为 0 的干净对照点。
 # (注意: 这与 --no_malicious_attack 不同, 后者会连泄漏模拟和检测一起关掉,
 #  变成场景②保真度模式; 本维度下 ft=0 仍然是场景①, 检测照常运行。)
 #
-# 设为 None 表示不遍历该维度 (沿用 args.py 的默认值 10)。
-MALICIOUS_FT_EPOCHS = [0]
+# 设为 None 表示不遍历该维度 (沿用 args.py 的默认值 50, 与
+# finetune_attack.py 的 --finetune_epochs 默认值一致)。
+#
+# ★ 本轮实验: **只做 ft=50** 这一档。
+#   50 轮是 finetune_attack.py 的默认微调轮数, 也是"攻击者拿到模型后
+#   反复本地微调以规避水印检测"这一威胁模型的代表强度。
+#   由于攻击强度是本轮要考察的**固定**条件, 该维度不参与遍历,
+#   实验数 = 3 数据集 × 2 模型 × 3 客户端数 = 18 个。
+MALICIOUS_FT_EPOCHS = [50]
 
 
 def _ratio_tag(ratio: str) -> str:

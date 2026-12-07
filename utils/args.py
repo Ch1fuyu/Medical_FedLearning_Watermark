@@ -120,13 +120,58 @@ def parser_args():
     #
     # 注意: 该值**不影响**正常客户端的联邦训练步长, 与 --local_ep 相互独立。
     # 取值 0 时恶意客户端与诚实客户端完全等价 (攻击强度为 0 的干净对照点)。
-    parser.add_argument('--malicious_ft_epochs', type=int, default=10,
+    parser.add_argument('--malicious_ft_epochs', type=int, default=50,
                         help='extra fine-tuning epochs performed by the malicious client '
                              'AFTER its normal local training (Mode B: local fine-tuning '
                              'attack). This is APPENDED to, not replacing, the normal '
                              'local_ep rounds. 0 disables the extra fine-tuning, making '
                              'the malicious client behave exactly like an honest one. '
-                             'Does not affect honest clients.')
+                             'Does not affect honest clients. '
+                             'Default 50 to match finetune_attack.py --finetune_epochs.')
+
+    # -------- 攻击段的"对齐"参数 (与 finetune_attack.py 保持一致) --------
+    #
+    # Mode B 的攻击段要与独立攻击脚本 (finetune_attack.py) 语义一致,
+    # 这样 main.py 里算出的 ΔPCC 才能与历史攻击实验直接横向对比。
+    # 差异点: 优化器类型 / 权重衰减 / 学习率 / 微调数据源。
+    parser.add_argument('--attack_optim', type=str, default='sgd',
+                        choices=['sgd', 'adam'],
+                        help='optimizer used by the Mode B attack phase. '
+                             'Matches finetune_attack.py (default sgd, momentum=0.9).')
+    parser.add_argument('--attack_weight_decay', type=float, default=1e-4,
+                        help='weight decay of the Mode B attack phase optimizer. '
+                             'Matches finetune_attack.py (1e-4).')
+    parser.add_argument('--attack_lr', type=float, default=None,
+                        help='learning rate of the Mode B attack phase. '
+                             'None = reuse --lr (default 0.001, same as '
+                             'finetune_attack.py --learning_rate).')
+    parser.add_argument('--attack_split_ratio', type=float, default=0.8,
+                        help='ratio of the test set used as the attack fine-tuning '
+                             'data (the rest is the held-out eval split). '
+                             'Matches finetune_attack.py --finetune_split_ratio.')
+    parser.add_argument('--attack_split_seed', type=int, default=42,
+                        help='seed for the attack fine-tuning data split '
+                             '(reproducibility). Matches finetune_attack.py --split_seed.')
+
+    # ========================= ΔPCC 评估参数 ========================
+    #
+    # 用于 Mode A (噪声对水印的影响) 与 Mode B (微调对水印的影响) 的
+    # ΔPCC 计算。默认值与 finetune_attack.py / pruning_attack.py 保持一致,
+    # 以保证 main.py 与独立攻击脚本的 ΔPCC 处于同一标尺。
+    parser.add_argument('--perf_fail_ratio', type=float, default=0.5,
+                        help='watermark detection tolerance: the relative ratio of '
+                             'autoencoder reconstruction degradation that is still '
+                             'tolerated. tau = max(perf_before * this, --tau_abs). '
+                             'Matches finetune_attack.py / pruning_attack.py (0.5).')
+    parser.add_argument('--tau_abs', type=float, default=0.01,
+                        help='absolute floor of the threshold tau (MSE). Prevents tau '
+                             'from collapsing when perf_before is tiny, so that ΔPCC is '
+                             'comparable across datasets / machines. '
+                             'Matches finetune_attack.py / pruning_attack.py (0.01).')
+    parser.add_argument('--no_delta_pcc', action='store_true', default=False,
+                        help='disable ΔPCC evaluation in Mode A / Mode B. '
+                             'Use this to save the ~2.4s per-evaluation overhead '
+                             'when only the similarity-based detection is needed.')
 
     # ========================= 差分隐私参数 ========================
     parser.add_argument('--dp', action='store_true', default=False, help='enable differential privacy')

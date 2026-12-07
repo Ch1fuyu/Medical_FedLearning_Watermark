@@ -8,6 +8,7 @@ from sklearn.metrics import roc_auc_score
 from models.light_autoencoder import LightAutoencoder
 from models.losses.multi_loss import MultiLoss, FocalLoss
 from utils.key_matrix_utils import KeyMatrixManager
+from utils.attack_phase import run_aligned_attack_phase
 
 
 def accuracy(output, target):
@@ -442,30 +443,31 @@ class TrainerPrivateEnhanced:
 
         adjusted_lr = self._resolve_lr(lr, current_epoch, total_epochs)
 
-        # 攻击段沿用联邦段的 optimizer (同一 lr, 动量状态延续) —— 若攻击段
-        # 被单独调用 (没有先跑 local_update), 则退化为新建一个 optimizer。
-        if self.optimizer is None:
-            self.optimizer = self._build_optimizer(adjusted_lr)
-
         # 快照 MultiLoss 诊断统计, 攻击段结束后恢复 (不让攻击污染主任务诊断)
         ml_state = self._capture_multiloss_state()
 
         try:
-            self._run_training_phase(
+            # 攻击段与 finetune_attack.py 严格对齐:
+            #   - 独立的优化器 (SGD momentum=0.9, wd=1e-4)
+            #   - 纯主任务损失 (BCEWithLogits / CrossEntropy), 不用 FocalLoss
+            #   - 不做梯度裁剪
+            #   - 不走 MultiLoss (既不缩放水印梯度, 也不写回权威水印)
+            #   - 攻击段结束后**不**加 DP 噪声
+            # 这样 main.py 里算出的 ΔPCC 才能与独立攻击脚本直接对比。
+            run_aligned_attack_phase(
+                model=self.model,
                 dataloader=dataloader,
-                n_epochs=attack_epochs,
+                attack_epochs=attack_epochs,
+                lr=adjusted_lr,
+                task_type=getattr(self.args, 'task_type', 'multilabel'),
+                optim_type=getattr(self.args, 'attack_optim', 'sgd'),
+                weight_decay=getattr(self.args, 'attack_weight_decay', 1e-4),
+                device=self.device,
                 phase_tag='ATK',
-                phase_skip_scaling=True,
                 client_id=client_id,
-                current_epoch=current_epoch,
-                total_epochs=total_epochs,
-                adjusted_lr=adjusted_lr,
             )
         finally:
             self._restore_multiloss_state(ml_state)
-
-        # 差分隐私噪声
-        self._apply_dp_noise()
 
         # 深拷贝: 返回值必须与 self.model 解耦, 否则调用方后续再训练
         # self.model 会把这个"快照"一起改掉。

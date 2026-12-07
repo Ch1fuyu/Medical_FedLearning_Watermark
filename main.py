@@ -161,15 +161,39 @@ class FederatedLearningOnChestMNIST(Experiment):
         # 这些模型**不进入 FedAvg 聚合**, 只用于训练后泄漏模拟与水印偏差检测。
         self._attacked_leak_models = {}  # {client_id: model_state_dict}
 
+        # 恶意客户端**联邦段**的模型 (攻击前的快照), 按 client_id 存放。
+        # 这是 Mode B 的 ΔPCC 基准模型: 与同轮的攻击后模型配对,
+        # 两者之差即"恶意本地微调对水印完整性的破坏程度"。
+        self._malicious_fl_baseline = {}  # {client_id: model_state_dict}
+
         # ========== 本地微调攻击 (Mode B) 配置 ==========
         # 恶意客户端在正常联邦本地训练时使用的微调轮数。
-        # 由 --malicious_ft_epochs 控制 (默认 10)。
+        # 由 --malicious_ft_epochs 控制 (默认 50, 与 finetune_attack.py 一致)。
         # 该值只作用于恶意客户端, 不影响诚实客户端的联邦本地步长 (self.local_ep)。
-        self.malicious_ft_epochs = int(getattr(args, 'malicious_ft_epochs', 10) or 0)
+        self.malicious_ft_epochs = int(getattr(args, 'malicious_ft_epochs', 50) or 0)
         logging.info(
             f'[攻击配置] 本地微调攻击: 恶意客户端微调 {self.malicious_ft_epochs} 轮 '
-            f'(联邦本地步长={self.local_ep}, 跳过梯度缩放, 不执行参数恢复)'
+            f'(联邦本地步长={self.local_ep}, 与 finetune_attack.py 对齐: '
+            f'跳过梯度缩放, 不执行参数恢复)'
         )
+
+        # ========== ΔPCC 评估器 (Mode A / Mode B) ==========
+        # 用于衡量"噪声 / 恶意微调对水印完整性的破坏程度"。
+        # 阈值参数与独立攻击脚本 (finetune_attack.py / pruning_attack.py) 一致。
+        self._delta_pcc_evaluator = None
+        self._delta_pcc_enabled = not getattr(args, 'no_delta_pcc', False)
+        if self._delta_pcc_enabled:
+            logging.info(
+                f'[ΔPCC] 已启用 (容忍度={getattr(args, "perf_fail_ratio", 0.5)}, '
+                f'绝对下限={getattr(args, "tau_abs", 0.01)})'
+            )
+        else:
+            logging.info('[ΔPCC] 已通过 --no_delta_pcc 关闭')
+
+        # ========== 攻击段微调数据加载器 (与 finetune_attack.py 对齐) ==========
+        # 攻击段用"测试集 8:2 划分的训练部分", 与 finetune_attack.py 完全一致。
+        # 懒加载: 只有真正发生攻击时才创建。
+        self._attack_ft_loader = None
 
         # 根据watermark_mode参数选择trainer
         if self.args.watermark_mode == 'enhanced':
@@ -375,6 +399,8 @@ class FederatedLearningOnChestMNIST(Experiment):
 
             # 清空上一轮缓存的"被泄露模型" (攻击后的模型)
             self._attacked_leak_models.clear()
+            # 清空上一轮缓存的"恶意客户端联邦段基准模型"
+            self._malicious_fl_baseline.clear()
 
             logging.info('Epoch: %d / %d' % (epoch + 1, self.epochs))
             
@@ -401,6 +427,9 @@ class FederatedLearningOnChestMNIST(Experiment):
                 if attack_mode == 'gaussian_noise' and 'attacked_models' in leak_info:
                     # 三种噪声等级分别追踪
                     attack_results = {}
+                    # Mode A 的 ΔPCC 基准: 该轮下发的**未加噪**定制模型
+                    # (泄漏客户端的 M_custom,k)。
+                    baseline_model = leak_info.get('original_model_params')
                     for level, attacked_model in leak_info['attacked_models'].items():
                         similarity_rankings, detected_leaker = self._track_model_leakage(
                             attacked_model, idxs_users
@@ -410,6 +439,15 @@ class FederatedLearningOnChestMNIST(Experiment):
                             'similarity_rankings': similarity_rankings,
                             'is_correct': (actual_leaker == detected_leaker)
                         }
+
+                        # ---- ΔPCC: 噪声对水印完整性的破坏程度 ----
+                        # 基准 = 未加噪的定制模型; 目标 = 该噪声等级下的模型。
+                        delta_pcc = self._evaluate_delta_pcc(
+                            baseline_model, attacked_model,
+                            label=f'轮次{epoch + 1} 噪声等级{level}'
+                        )
+                        if delta_pcc is not None:
+                            attack_results[level]['delta_pcc'] = delta_pcc
 
                         # 精简日志：每个噪声等级只输出 Top-1 + 实际泄漏者，避免冗长
                         actual_sim = next((sim for c, sim in similarity_rankings if c == actual_leaker), 0.0)
@@ -542,6 +580,13 @@ class FederatedLearningOnChestMNIST(Experiment):
                 if is_malicious and attacked_w is not None:
                     self._attacked_leak_models[idx] = attacked_w
 
+                # ---- Mode B 的 ΔPCC 基准: 同轮的联邦段模型 fl_state ----
+                # 恶意客户端的联邦段产物 (攻击前的快照) 就是 Mode B 的基准模型,
+                # 目标是攻击后的模型 —— 二者之差即"恶意本地微调对水印的破坏程度"。
+                # 这里保存的是**深拷贝**, 与攻击段的就地训练完全解耦。
+                if is_malicious:
+                    self._malicious_fl_baseline[idx] = copy.deepcopy(fl_state)
+
                 # 清理临时变量，释放内存
                 del local_w, local_loss, local_acc
             
@@ -561,6 +606,11 @@ class FederatedLearningOnChestMNIST(Experiment):
                     post_train_leak_info=post_train_leak_info
                 )
                 if detection_result is not None:
+                    # ---- Mode B 的 ΔPCC: 微调攻击对水印的破坏程度 ----
+                    # 基准 = 同轮的联邦段模型 fl_state; 目标 = 攻击后模型。
+                    detection_result['delta_pcc'] = self._eval_mode_b_delta_pcc(
+                        epoch + 1, post_train_leak_info
+                    )
                     self.watermark_detection_results.append(detection_result)
 
             # ========== 聚合前：计算参与训练的客户端的权重（相对于总数据集） ==========
@@ -794,11 +844,23 @@ class FederatedLearningOnChestMNIST(Experiment):
                         stats_row[f'leakage_noise{noise_level}_similarity_actual'] = float(ar_actual_sim) if ar_actual_sim is not None else None
                         stats_row[f'leakage_noise{noise_level}_similarity_detected'] = float(ar_detected_sim) if ar_detected_sim is not None else None
                         stats_row[f'leakage_noise{noise_level}_correct'] = 1 if ar.get('is_correct') else 0
+                        # Mode A 的 ΔPCC (噪声对水印的破坏程度)
+                        dp = ar.get('delta_pcc')
+                        stats_row[f'leakage_noise{noise_level}_delta_pcc'] = _to_float_or_none(dp['delta_pcc']) if dp else None
+                        stats_row[f'leakage_noise{noise_level}_pcc_perf_before'] = _to_float_or_none(dp['perf_before']) if dp else None
+                        stats_row[f'leakage_noise{noise_level}_pcc_perf_after'] = _to_float_or_none(dp['perf_after']) if dp else None
+                        stats_row[f'leakage_noise{noise_level}_pcc_tau'] = _to_float_or_none(dp['tau']) if dp else None
+                        stats_row[f'leakage_noise{noise_level}_pcc_infringement'] = (1 if dp['is_infringement'] else 0) if dp else None
                     else:
                         stats_row[f'leakage_noise{noise_level}_detected'] = None
                         stats_row[f'leakage_noise{noise_level}_similarity_actual'] = None
                         stats_row[f'leakage_noise{noise_level}_similarity_detected'] = None
                         stats_row[f'leakage_noise{noise_level}_correct'] = None
+                        stats_row[f'leakage_noise{noise_level}_delta_pcc'] = None
+                        stats_row[f'leakage_noise{noise_level}_pcc_perf_before'] = None
+                        stats_row[f'leakage_noise{noise_level}_pcc_perf_after'] = None
+                        stats_row[f'leakage_noise{noise_level}_pcc_tau'] = None
+                        stats_row[f'leakage_noise{noise_level}_pcc_infringement'] = None
             else:
                 stats_row['leakage_actual_client'] = None
                 for noise_level in [1, 2, 3]:
@@ -806,6 +868,11 @@ class FederatedLearningOnChestMNIST(Experiment):
                     stats_row[f'leakage_noise{noise_level}_similarity_actual'] = None
                     stats_row[f'leakage_noise{noise_level}_similarity_detected'] = None
                     stats_row[f'leakage_noise{noise_level}_correct'] = None
+                    stats_row[f'leakage_noise{noise_level}_delta_pcc'] = None
+                    stats_row[f'leakage_noise{noise_level}_pcc_perf_before'] = None
+                    stats_row[f'leakage_noise{noise_level}_pcc_perf_after'] = None
+                    stats_row[f'leakage_noise{noise_level}_pcc_tau'] = None
+                    stats_row[f'leakage_noise{noise_level}_pcc_infringement'] = None
 
             # 添加水印偏差检测信息
             wm_record = next((r for r in self.watermark_detection_results if r.get('round') == current_round), None)
@@ -834,12 +901,24 @@ class FederatedLearningOnChestMNIST(Experiment):
                 stats_row['watermark_similarity_actual'] = float(actual_sim) if actual_sim is not None else None
                 stats_row['watermark_similarity_detected'] = float(detected_sim) if detected_sim is not None else None
                 stats_row['watermark_detection_correct'] = 1 if wm_record.get('is_detection_correct') else 0
+                # Mode B 的 ΔPCC (恶意微调对水印的破坏程度)
+                dp = wm_record.get('delta_pcc')
+                stats_row['watermark_delta_pcc'] = _to_float_or_none(dp['delta_pcc']) if dp else None
+                stats_row['watermark_pcc_perf_before'] = _to_float_or_none(dp['perf_before']) if dp else None
+                stats_row['watermark_pcc_perf_after'] = _to_float_or_none(dp['perf_after']) if dp else None
+                stats_row['watermark_pcc_tau'] = _to_float_or_none(dp['tau']) if dp else None
+                stats_row['watermark_pcc_infringement'] = (1 if dp['is_infringement'] else 0) if dp else None
             else:
                 stats_row['watermark_actual_client'] = None
                 stats_row['watermark_detected_client'] = None
                 stats_row['watermark_similarity_actual'] = None
                 stats_row['watermark_similarity_detected'] = None
                 stats_row['watermark_detection_correct'] = None
+                stats_row['watermark_delta_pcc'] = None
+                stats_row['watermark_pcc_perf_before'] = None
+                stats_row['watermark_pcc_perf_after'] = None
+                stats_row['watermark_pcc_tau'] = None
+                stats_row['watermark_pcc_infringement'] = None
 
             stats_rows.append(stats_row)
 
@@ -897,6 +976,19 @@ class FederatedLearningOnChestMNIST(Experiment):
                                     [int(cid), float(sim)] for cid, sim in ar['similarity_rankings']
                                 ]
                             }
+                            # Mode A 的 ΔPCC: 噪声对该等级水印的破坏程度
+                            # (基准 = 未加噪的定制模型)
+                            if ar.get('delta_pcc'):
+                                attack_results_serializable[str(level)]['delta_pcc'] = {
+                                    'perf_before': float(ar['delta_pcc']['perf_before']),
+                                    'perf_after': float(ar['delta_pcc']['perf_after']),
+                                    'perf_fail': float(ar['delta_pcc']['perf_fail']),
+                                    'tau': float(ar['delta_pcc']['tau']),
+                                    'delta_perf': float(ar['delta_pcc']['delta_perf']),
+                                    'delta_pcc': float(ar['delta_pcc']['delta_pcc']),
+                                    'is_infringement': bool(ar['delta_pcc']['is_infringement']),
+                                    'result_text': str(ar['delta_pcc']['result_text']),
+                                }
                         trace_entry['attack_results'] = attack_results_serializable
                     serializable_trace.append(trace_entry)
 
@@ -940,6 +1032,10 @@ class FederatedLearningOnChestMNIST(Experiment):
                             # 本地微调攻击 (Mode B) 的配置, 便于按攻击强度区分实验
                             'local_ep': self.local_ep,
                             'malicious_ft_epochs': self.malicious_ft_epochs,
+                            # Mode A 的 ΔPCC 配置
+                            'delta_pcc_enabled': bool(self._delta_pcc_enabled),
+                            'perf_fail_ratio': float(getattr(self.args, 'perf_fail_ratio', 0.5)),
+                            'tau_abs': float(getattr(self.args, 'tau_abs', 0.01)),
                         },
                         'total_leakages': int(len(self.trace_results)),
                         'overall_correct': int(correct_count),
@@ -1015,6 +1111,20 @@ class FederatedLearningOnChestMNIST(Experiment):
                         },
                         'client_assessments': {}
                     }
+                    # Mode B 的 ΔPCC: 恶意本地微调对水印的破坏程度
+                    # (基准 = 同轮联邦段模型, 目标 = 攻击后模型)
+                    if r.get('delta_pcc'):
+                        d = r['delta_pcc']
+                        round_data['delta_pcc'] = {
+                            'perf_before': float(d['perf_before']),
+                            'perf_after': float(d['perf_after']),
+                            'perf_fail': float(d['perf_fail']),
+                            'tau': float(d['tau']),
+                            'delta_perf': float(d['delta_perf']),
+                            'delta_pcc': float(d['delta_pcc']),
+                            'is_infringement': bool(d['is_infringement']),
+                            'result_text': str(d['result_text']),
+                        }
                     for k, v in r['client_assessments'].items():
                         round_data['client_assessments'][str(k)] = {
                             'similarity': float(v['similarity']) if v.get('similarity') is not None else None,
@@ -1036,7 +1146,17 @@ class FederatedLearningOnChestMNIST(Experiment):
                             # 本地微调攻击 (Mode B) 的配置, 便于论文复现与核对
                             'local_ep': self.local_ep,
                             'malicious_ft_epochs': self.malicious_ft_epochs,
-                            'attack_mode': 'local_finetuning'
+                            'attack_mode': 'local_finetuning',
+                            # 攻击段与 finetune_attack.py 对齐的配置
+                            'attack_optim': str(getattr(self.args, 'attack_optim', 'sgd')),
+                            'attack_weight_decay': float(getattr(self.args, 'attack_weight_decay', 1e-4)),
+                            'attack_lr': float(getattr(self.args, 'attack_lr', None) or self.lr),
+                            'attack_split_ratio': float(getattr(self.args, 'attack_split_ratio', 0.8)),
+                            'attack_split_seed': int(getattr(self.args, 'attack_split_seed', 42)),
+                            # Mode B 的 ΔPCC 配置
+                            'delta_pcc_enabled': bool(self._delta_pcc_enabled),
+                            'perf_fail_ratio': float(getattr(self.args, 'perf_fail_ratio', 0.5)),
+                            'tau_abs': float(getattr(self.args, 'tau_abs', 0.01)),
                         },
                         'total_detections': int(len(self.watermark_detection_results)),
                         'correct_detections': int(correct_detections),
@@ -1090,10 +1210,20 @@ class FederatedLearningOnChestMNIST(Experiment):
                 'leakage_noise1_detected', 'leakage_noise1_similarity_actual', 'leakage_noise1_similarity_detected', 'leakage_noise1_correct',
                 'leakage_noise2_detected', 'leakage_noise2_similarity_actual', 'leakage_noise2_similarity_detected', 'leakage_noise2_correct',
                 'leakage_noise3_detected', 'leakage_noise3_similarity_actual', 'leakage_noise3_similarity_detected', 'leakage_noise3_correct',
+                # Mode A 的 ΔPCC (噪声对水印完整性的破坏程度)
+                'leakage_noise1_delta_pcc', 'leakage_noise1_pcc_perf_before', 'leakage_noise1_pcc_perf_after',
+                'leakage_noise1_pcc_tau', 'leakage_noise1_pcc_infringement',
+                'leakage_noise2_delta_pcc', 'leakage_noise2_pcc_perf_before', 'leakage_noise2_pcc_perf_after',
+                'leakage_noise2_pcc_tau', 'leakage_noise2_pcc_infringement',
+                'leakage_noise3_delta_pcc', 'leakage_noise3_pcc_perf_before', 'leakage_noise3_pcc_perf_after',
+                'leakage_noise3_pcc_tau', 'leakage_noise3_pcc_infringement',
                 # 水印偏差检测
                 'watermark_actual_client', 'watermark_detected_client',
                 'watermark_similarity_actual', 'watermark_similarity_detected',
                 'watermark_detection_correct',
+                # Mode B 的 ΔPCC (恶意本地微调对水印完整性的破坏程度)
+                'watermark_delta_pcc', 'watermark_pcc_perf_before', 'watermark_pcc_perf_after',
+                'watermark_pcc_tau', 'watermark_pcc_infringement',
             ]
             df = pd.DataFrame(stats_rows, columns=columns)
             now = datetime.now().strftime('%Y%m%d%H%M%S')
@@ -1780,7 +1910,8 @@ class FederatedLearningOnChestMNIST(Experiment):
 
         Args:
             client_idx: 恶意客户端 ID
-            dataloader: 该客户端的本地数据加载器 (与联邦段同一个)
+            dataloader: 该客户端的本地数据加载器 (联邦段用; 攻击段改用
+                与 finetune_attack.py 一致的微调数据)
             attack_epochs: 额外微调轮数 (攻击强度)
             current_epoch: 当前全局轮次 (0 索引), 用于学习率调度
 
@@ -1790,18 +1921,153 @@ class FederatedLearningOnChestMNIST(Experiment):
         if attack_epochs <= 0:
             return None
 
+        # 攻击段的数据源: 与 finetune_attack.py 一致 (测试集 8:2 划分的
+        # 训练部分)。若加载失败则回退到该客户端的本地训练数据, 保证攻击
+        # 不会因为数据加载问题而失效。
+        attack_loader = self._get_attack_finetune_loader()
+        if attack_loader is None:
+            attack_loader = dataloader
+            logging.warning(
+                '[攻击配置] 微调数据加载失败, 回退到客户端本地训练数据'
+            )
+        else:
+            logging.info(
+                f'[攻击配置] 客户端 {client_idx} 攻击段使用微调专用数据 '
+                f'(与 finetune_attack.py 对齐)'
+            )
+
+        # 攻击段的学习率: --attack_lr 优先, 否则复用联邦段的 lr。
+        attack_lr = getattr(self.args, 'attack_lr', None)
+        if attack_lr is None:
+            attack_lr = self.lr
+
         # 联邦段的产物已被调用方快照, 这里可以安全地就地训练 self.model。
         with isolated_rng():
             attacked_state = self.trainer.attack_finetune(
-                dataloader=dataloader,
+                dataloader=attack_loader,
                 attack_epochs=attack_epochs,
-                lr=self.lr,
+                lr=attack_lr,
                 client_id=client_idx,
                 current_epoch=current_epoch,
                 total_epochs=self.epochs,
             )
 
         return attacked_state
+
+    def _get_attack_finetune_loader(self):
+        """
+        获取攻击段专用的微调数据加载器 (懒加载)。
+
+        与 ``finetune_attack.py`` 完全一致: 只使用**测试集**, 再按
+        ``--attack_split_ratio`` (默认 0.8) 划分出微调训练部分,
+        保证微调阶段完全不接触原训练集数据。
+
+        Returns:
+            DataLoader; 加载失败时返回 None
+        """
+        if self._attack_ft_loader is not None:
+            return self._attack_ft_loader
+
+        try:
+            from utils.finetune_attack_data import load_finetune_attack_loader
+
+            self._attack_ft_loader = load_finetune_attack_loader(
+                dataset_name=self.dataset,
+                batch_size=self.batch_size,
+                data_root=getattr(self.args, 'data_root', './data'),
+                seed=getattr(self.args, 'attack_split_seed', 42),
+                train_ratio=getattr(self.args, 'attack_split_ratio', 0.8),
+            )
+        except Exception as e:  # noqa: BLE001
+            logging.warning(f'加载攻击段微调数据失败: {e}')
+            self._attack_ft_loader = None
+
+        return self._attack_ft_loader
+
+    def _eval_mode_b_delta_pcc(self, current_round, post_train_leak_info):
+        """
+        计算 Mode B 的 ΔPCC (恶意本地微调对水印完整性的破坏程度)。
+
+        基准模型 = **同轮联邦段**的模型 ``fl_state`` (攻击前的快照);
+        目标模型 = 恶意客户端微调后的模型 (被泄露的那个)。
+
+        Args:
+            current_round: 当前轮次 (1 索引), 仅用于日志
+            post_train_leak_info: 训练后泄露信息 (含 leaked_client / model_params)
+
+        Returns:
+            ΔPCC 结果字典; 不可用时返回 None
+        """
+        if post_train_leak_info is None:
+            return None
+
+        leaked_client = post_train_leak_info.get('leaked_client')
+        if leaked_client is None:
+            return None
+
+        baseline_state = self._malicious_fl_baseline.get(leaked_client)
+        target_state = post_train_leak_info.get('model_params')
+
+        if baseline_state is None or target_state is None:
+            return None
+
+        return self._evaluate_delta_pcc(
+            baseline_state, target_state,
+            label=f'轮次{current_round} 恶意客户端{leaked_client} 微调攻击'
+        )
+
+    def _get_delta_pcc_evaluator(self):
+        """
+        获取 ΔPCC 评估器 (懒加载)。
+
+        Returns:
+            DeltaPCCEvaluator; 不可用时返回 None
+        """
+        if not self._delta_pcc_enabled:
+            return None
+
+        if self._delta_pcc_evaluator is None:
+            try:
+                from utils.main_delta_pcc import DeltaPCCEvaluator
+
+                self._delta_pcc_evaluator = DeltaPCCEvaluator(
+                    key_matrix_path=self.args.key_matrix_path,
+                    autoencoder_weights_dir=os.path.join('save', 'autoencoder'),
+                    model=self.model,
+                    perf_fail_ratio=getattr(self.args, 'perf_fail_ratio', 0.5),
+                    tau_abs=getattr(self.args, 'tau_abs', 0.01),
+                    data_root=getattr(self.args, 'data_root', './data'),
+                )
+            except Exception as e:  # noqa: BLE001
+                logging.warning(f'初始化 ΔPCC 评估器失败: {e}')
+                self._delta_pcc_evaluator = None
+
+        return self._delta_pcc_evaluator
+
+    def _evaluate_delta_pcc(self, baseline_state, target_state, label=''):
+        """
+        计算 ΔPCC 并记录日志 (失败返回 None, 不中断训练)。
+
+        Args:
+            baseline_state: 基准模型 state_dict
+            target_state: 目标模型 state_dict
+            label: 日志标签
+
+        Returns:
+            ΔPCC 结果字典; 不可用时返回 None
+        """
+        evaluator = self._get_delta_pcc_evaluator()
+        if evaluator is None:
+            return None
+
+        result = evaluator.evaluate(baseline_state, target_state, model=self.model)
+        if result is None:
+            return None
+
+        logging.info(f'[ΔPCC] {label} ΔPCC={result["delta_pcc"]:.6f} '
+                     f'(perf {result["perf_before"]:.4f} -> {result["perf_after"]:.4f}, '
+                     f'τ={result["tau"]:.4f}) -> {result["result_text"]}')
+        return result
 
     def _get_current_malicious_client(self, epoch, idxs_users):
         """

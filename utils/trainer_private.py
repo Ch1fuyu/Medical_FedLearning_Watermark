@@ -4,6 +4,7 @@ import torch.nn.functional as F
 from torch import optim
 from models.light_autoencoder import LightAutoencoder
 from utils.key_matrix_utils import KeyMatrixManager
+from utils.attack_phase import run_aligned_attack_phase
 try:
     from sklearn.metrics import roc_auc_score
 except Exception:
@@ -255,24 +256,24 @@ class TrainerPrivate(object):
 
         adjusted_lr = self._resolve_lr(lr, current_epoch, total_epochs)
 
-        # 攻击段沿用联邦段的 optimizer (同一 lr, 动量状态延续) —— 若攻击段
-        # 被单独调用 (没有先跑 local_update), 则退化为新建一个 optimizer。
-        if self.optimizer is None:
-            self.optimizer = self._build_optimizer(adjusted_lr)
-
-        self._run_training_phase(
+        # 攻击段与 finetune_attack.py 严格对齐:
+        #   - 独立的优化器 (SGD momentum=0.9, wd=1e-4)
+        #   - 纯主任务损失 (BCEWithLogits / CrossEntropy)
+        #   - 不做梯度裁剪
+        #   - 攻击段结束后**不**写回权威水印, 也**不**加 DP 噪声
+        # 这样 main.py 里算出的 ΔPCC 才能与独立攻击脚本直接对比。
+        run_aligned_attack_phase(
+            model=self.model,
             dataloader=dataloader,
-            n_epochs=attack_epochs,
+            attack_epochs=attack_epochs,
+            lr=adjusted_lr,
+            task_type=getattr(self.args, 'task_type', 'multilabel'),
+            optim_type=getattr(self.args, 'attack_optim', 'sgd'),
+            weight_decay=getattr(self.args, 'attack_weight_decay', 1e-4),
+            device=self.device,
             phase_tag='ATK',
             client_id=client_id,
-            adjusted_lr=adjusted_lr,
         )
-
-        # 攻击段结束后**不**写回权威水印 —— 这正是"恶意客户端通过微调
-        # 破坏水印"的语义。
-
-        # 如果启用差分隐私（DP），为每个参数添加噪声
-        self._apply_dp_noise()
 
         # 深拷贝: 返回值必须与 self.model 解耦, 否则调用方后续再训练
         # self.model 会把这个"快照"一起改掉。
