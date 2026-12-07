@@ -68,7 +68,19 @@ def parser_args():
     # ========================= 模型泄漏追踪配置 ========================
     parser.add_argument('--enable_leakage_tracking', action='store_true', default=False, help='enable model leakage tracking simulation and detection')
     parser.add_argument('--no_source_tracing', action='store_false', dest='enable_source_tracing', help='disable leakage source tracing while keeping customized model distribution')
-    parser.add_argument('--leak_interval', type=int, default=1, help='leak simulation interval (every N rounds), set to 0 to disable')
+    parser.add_argument('--leak_interval', type=int, default=10,
+                        help='攻击与 ΔPCC 评估的执行间隔 (每 N 轮执行一次), '
+                             'set to 0 to disable. '
+                             '该参数**统一控制**以下全部环节, 它们的触发条件都是 '
+                             '(epoch+1) %% leak_interval == 0: '
+                             '(1) Mode A 训练前泄漏模拟 + 三档高斯噪声攻击 + '
+                             '泄漏源追踪 + Mode A 的 ΔPCC; '
+                             '(2) Mode B 恶意客户端的选取 (即是否执行 '
+                             'malicious_ft_epochs 轮微调攻击) + 训练后泄漏模拟 + '
+                             '水印偏差检测 + Mode B 的 ΔPCC. '
+                             '调大该值可显著减少攻击与 ΔPCC 的计算开销 '
+                             '(每轮要跑 4 次自编码器重建评估). '
+                             '注意: 该间隔同时决定了攻击的发生频率, 不只是采样频率.')
     parser.add_argument('--leak_attack_mode', type=str, default='gaussian_noise', choices=['none', 'gaussian_noise'], help='attack mode after model leakage')
     parser.add_argument('--leak_noise_weak', type=float, default=0.01, help='weak noise scale for level 1 (ratio of mean watermark value)')
     parser.add_argument('--leak_noise_medium', type=float, default=0.05, help='medium noise scale for level 2 (ratio of mean watermark value)')
