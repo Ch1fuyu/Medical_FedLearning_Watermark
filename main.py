@@ -20,6 +20,7 @@ from utils.dataset import get_data, DatasetSplit
 from utils.trainer_private import TrainerPrivate, TesterPrivate
 from utils.trainer_private_enhanced import TrainerPrivateEnhanced
 from utils.autoencoder_finetuner import AutoencoderFinetuner, finetune_autoencoder_encoder
+from utils.rng_utils import isolated_rng
 import pandas as pd
 
 set_seed()
@@ -64,7 +65,12 @@ logging.basicConfig(
     handlers=[
         logging.StreamHandler(sys.stdout),  # 输出到控制台
         logging.FileHandler(log_file_name, mode='a', encoding='utf-8')  # 追加模式
-    ]
+    ],
+    # force=True：utils.args.parser_args() 在本行之前可能已经触发过一次
+    # 隐式的 basicConfig()（logging.info 在无 handler 时自动执行，装的是
+    # stderr + WARNING 级别）。不加 force 时本配置会被静默忽略，
+    # 导致所有 INFO 日志消失（控制台只剩 print/tqdm 的内容）。
+    force=True,
 )
 
 # 备份后立即记录信息
@@ -176,6 +182,16 @@ class FederatedLearningOnChestMNIST(Experiment):
             self.autoencoder_finetuner = None
             
         self.tester = TesterPrivate(self.model, self.device, args=self.args)
+
+        # ========== ΔPCC 侵权评估 (合谋场景) ==========
+        # 与 grad_redu_exact_detect 分支同一标尺: 衡量攻击对水印完整性的
+        # 破坏程度, 而非仅仅"归因对不对"。
+        self._delta_pcc_evaluator = None
+        self._delta_pcc_enabled = not getattr(args, 'no_delta_pcc', False)
+        if self._delta_pcc_enabled:
+            logging.info('[ΔPCC] 已启用 (合谋场景)')
+        else:
+            logging.info('[ΔPCC] 已通过 --no_delta_pcc 关闭')
 
         self._log_leak_mode_summary()
 
@@ -548,12 +564,18 @@ class FederatedLearningOnChestMNIST(Experiment):
                     self.watermark_detection_results.append(detection_result)
 
                 # 抗合谋：模拟 K 个客户端合谋发布参数平均值，并做见证点归因
+                # --collusion_sizes "2,3" 时同一轮内对各规模分别抽样、分别归因，
+                # 因此 K=2/3 共享同一次联邦训练轨迹，无需各跑一遍。
                 if getattr(self.args, 'enable_collusion_detection', False):
-                    collusion_info = self._simulate_collusion_leakage(
-                        epoch, idxs_users, local_ws
-                    )
-                    if collusion_info is not None:
-                        self._detect_collusion_leakage(collusion_info, idxs_users)
+                    for _K in getattr(self.args, 'collusion_eval_sizes',
+                                     [getattr(self.args, 'collusion_size', 2)]):
+                        collusion_info = self._simulate_collusion_leakage(
+                            epoch, idxs_users, local_ws,
+                            local_train_loader=local_train_loader,
+                            K=_K
+                        )
+                        if collusion_info is not None:
+                            self._detect_collusion_leakage(collusion_info, idxs_users)
 
             # ========== 聚合前：计算参与训练的客户端的权重（相对于总数据集） ==========
             client_weights = []
@@ -830,21 +852,81 @@ class FederatedLearningOnChestMNIST(Experiment):
                 stats_row['watermark_detection_correct'] = None
 
             # 添加抗合谋归因信息（见证点子集匹配）
-            coll_record = next((r for r in self.collusion_detection_results
-                                if r.get('round') == current_round), None)
-            if coll_record:
-                stats_row['collusion_actual_clients'] = ','.join(
-                    str(c) for c in (coll_record.get('actual_colluders') or []))
-                stats_row['collusion_detected_clients'] = ','.join(
-                    str(c) for c in (coll_record.get('detected_colluders') or []))
-                stats_row['collusion_estimated_size'] = coll_record.get('estimated_size')
-                stats_row['collusion_attribution_correct'] = (
-                    1 if coll_record.get('is_correct') else 0)
+            # 同一轮可能有多个攻击档位 (none / finetune / noise1..3)。
+            #  - 主档位 (noise2 / finetune / none) 写到无后缀的列, 兼容旧表;
+            #  - 每个档位再写一组 collusion_<variant>_* 后缀列, 便于按档位统计。
+            coll_records = [r for r in self.collusion_detection_results
+                            if r.get('round') == current_round]
+            # 注意: 攻击模式 / 规模列表 / 档位列表属于整次实验的元信息,
+            # 已随 experiment_info 写入 collusion 结果 JSON(和文件名),
+            # 不再逐行写入 Excel, 避免几十列重复的常量字符串。
+
+            def _fill_collusion_cols(prefix, rec, include_shared=True):
+                # include_shared=False 时跳过与攻击档位无关的列
+                # (合谋者身份 / 攻击前性能 / τ), 这些量同一 K 的各个档位完全相同,
+                # 由 collusion_K<K>_ 前缀统一记录一次。
+                if include_shared:
+                    stats_row[f'{prefix}actual_clients'] = ','.join(
+                        str(c) for c in (rec.get('actual_colluders') or []))
+                stats_row[f'{prefix}detected_clients'] = ','.join(
+                    str(c) for c in (rec.get('detected_colluders') or []))
+                stats_row[f'{prefix}estimated_size'] = rec.get('estimated_size')
+                stats_row[f'{prefix}attribution_correct'] = (
+                    1 if rec.get('is_correct') else 0)
+                stats_row[f'{prefix}abstained'] = 1 if rec.get('abstained') else 0
+                stats_row[f'{prefix}abstain_reason'] = rec.get('abstain_reason')
+                _dp = rec.get('delta_pcc')
+                stats_row[f'{prefix}delta_pcc'] = (
+                    _to_float_or_none(_dp['delta_pcc']) if _dp else None)
+                if include_shared:
+                    stats_row[f'{prefix}pcc_perf_before'] = (
+                        _to_float_or_none(_dp['perf_before']) if _dp else None)
+                stats_row[f'{prefix}pcc_perf_after'] = (
+                    _to_float_or_none(_dp['perf_after']) if _dp else None)
+                if include_shared:
+                    stats_row[f'{prefix}pcc_tau'] = (
+                        _to_float_or_none(_dp['tau']) if _dp else None)
+                stats_row[f'{prefix}pcc_infringement'] = (
+                    (1 if _dp['is_infringement'] else 0) if _dp else None)
+
+            def _fill_shared_collusion_cols(prefix, rec):
+                # 同一合谋规模下所有攻击档位共用的量, 只记录一次。
+                stats_row[f'{prefix}actual_clients'] = ','.join(
+                    str(c) for c in (rec.get('actual_colluders') or []))
+                _dp = rec.get('delta_pcc')
+                stats_row[f'{prefix}pcc_perf_before'] = (
+                    _to_float_or_none(_dp['perf_before']) if _dp else None)
+                stats_row[f'{prefix}pcc_tau'] = (
+                    _to_float_or_none(_dp['tau']) if _dp else None)
+
+            def _clear_collusion_cols(prefix):
+                for suffix in ('actual_clients', 'detected_clients',
+                               'estimated_size', 'attribution_correct',
+                               'abstained', 'abstain_reason',
+                               'delta_pcc', 'pcc_perf_before', 'pcc_perf_after',
+                               'pcc_tau', 'pcc_infringement'):
+                    stats_row[f'{prefix}{suffix}'] = None
+
+            if coll_records:
+                primary = next((r for r in coll_records
+                                if r.get('attack_variant')
+                                in ('noise2', 'finetune', 'none')), coll_records[0])
+                _fill_collusion_cols('collusion_', primary)
+                seen_sizes = set()
+                for rec in coll_records:
+                    k = rec.get('collusion_size')
+                    # 每个 K 的公共量只记一次: collusion_K2_actual_clients /
+                    # collusion_K2_pcc_perf_before / collusion_K2_pcc_tau
+                    if k not in seen_sizes:
+                        seen_sizes.add(k)
+                        _fill_shared_collusion_cols(f'collusion_K{k}_', rec)
+                    # 各攻击档位只记自身特有的指标:
+                    # collusion_K2_noise1_delta_pcc / _attribution_correct / ...
+                    _fill_collusion_cols(
+                        f"collusion_K{k}_{rec.get('attack_variant')}_", rec,
+                        include_shared=False)
             else:
-                stats_row['collusion_actual_clients'] = None
-                stats_row['collusion_detected_clients'] = None
-                stats_row['collusion_estimated_size'] = None
-                stats_row['collusion_attribution_correct'] = None
+                _clear_collusion_cols('collusion_')
 
             stats_rows.append(stats_row)
 
@@ -1050,24 +1132,26 @@ class FederatedLearningOnChestMNIST(Experiment):
             logging.info(f'合谋归因准确率: {coll_accuracy:.2f}% '
                          f'({correct_coll}/{len(self.collusion_detection_results)})')
 
-            # 按合谋规模分组统计
+            # 按 (合谋规模, 攻击档位) 分组统计
             by_K = {}
             for r in self.collusion_detection_results:
                 k = len(r.get('actual_colluders', []) or [])
-                slot = by_K.setdefault(k, {'total': 0, 'correct': 0})
+                key = (k, r.get('attack_variant', 'none'))
+                slot = by_K.setdefault(key, {'total': 0, 'correct': 0})
                 slot['total'] += 1
                 if r.get('is_correct'):
                     slot['correct'] += 1
-            for k in sorted(by_K):
-                s = by_K[k]
-                logging.info(f'  K={k}: {s["correct"]}/{s["total"]} = '
+            for k, variant in sorted(by_K):
+                s = by_K[(k, variant)]
+                logging.info(f'  K={k} [{variant}]: {s["correct"]}/{s["total"]} = '
                              f'{s["correct"] / s["total"] * 100:.2f}%')
 
             logging.info('详细合谋归因记录:')
             for r in self.collusion_detection_results:
                 status = '✓' if r.get('is_correct') else '✗'
                 logging.info(
-                    f"  轮次 {r['round']} ({r.get('leak_stage', '?')}): "
+                    f"  轮次 {r['round']} ({r.get('leak_stage', '?')}/"
+                    f"{r.get('attack_variant', 'none')}): "
                     f"实际={r.get('actual_colluders')}, "
                     f"检出={r.get('detected_colluders')} "
                     f"(估计规模={r.get('estimated_size')}) [{status}]"
@@ -1089,6 +1173,11 @@ class FederatedLearningOnChestMNIST(Experiment):
                     rounds_data.append({
                         'round': int(r['round']),
                         'leak_stage': r.get('leak_stage'),
+                        'collusion_size': (int(r['collusion_size'])
+                                           if r.get('collusion_size') is not None
+                                           else None),
+                        'attack_mode': r.get('attack_mode'),
+                        'attack_variant': r.get('attack_variant'),
                         'actual_colluders': [int(c) for c in
                                              (r.get('actual_colluders') or [])],
                         'detected_colluders': [int(c) for c in
@@ -1103,6 +1192,23 @@ class FederatedLearningOnChestMNIST(Experiment):
                         'margin': (float(r['margin'])
                                    if isinstance(r.get('margin'), (int, float))
                                    else None),
+                        # P0: 归因质量
+                        'abstained': bool(r.get('abstained')),
+                        'abstain_reason': r.get('abstain_reason'),
+                        'decoder': r.get('decoder'),
+                        'n_points': (int(r['n_points'])
+                                     if r.get('n_points') is not None else None),
+                        'per_size_error': (
+                            {str(k): float(v) for k, v in r['per_size_error'].items()}
+                            if r.get('per_size_error') else None),
+                        # P1: 规模估计误差
+                        'size_error': (int(r['size_error'])
+                                       if r.get('size_error') is not None else None),
+                        # P1: ΔPCC
+                        'delta_pcc': (
+                            {k: (float(v) if isinstance(v, (int, float)) else v)
+                             for k, v in r['delta_pcc'].items()}
+                            if r.get('delta_pcc') else None),
                     })
 
                 with open(collusion_log_path, 'w', encoding='utf-8') as f:
@@ -1114,18 +1220,43 @@ class FederatedLearningOnChestMNIST(Experiment):
                             'epochs': self.epochs,
                             'leak_interval': getattr(self.args, 'leak_interval', 0),
                             'collusion_size': getattr(self.args, 'collusion_size', 2),
+                            'collusion_sizes_tested': getattr(
+                                self.args, 'collusion_eval_sizes', None),
                             'collusion_leak_stage': getattr(self.args,
                                                             'collusion_leak_stage',
                                                             'pre_training'),
+                            'collusion_attack_mode': getattr(self.args,
+                                                             'collusion_attack_mode',
+                                                             'none'),
+                            'collusion_ft_epochs': getattr(self.args,
+                                                          'collusion_ft_epochs', None),
+                            'collusion_noise_configs': (
+                                {str(k): v for k, v in
+                                 getattr(self.args, 'collusion_noise_configs', {}).items()}),
                             'witness_enabled': getattr(self.args, 'enable_witness', True),
                         },
                         'total_collusions': int(len(self.collusion_detection_results)),
                         'correct_attributions': int(correct_coll),
                         'attribution_accuracy': float(coll_accuracy),
+                        # P0: 弃权统计。弃权与"选错"是不同性质的失败,
+                        # 分开统计才能判断瓶颈在证据量还是见证点区分度。
+                        'abstentions': int(sum(1 for r in self.collusion_detection_results
+                                               if r.get('abstained'))),
+                        # P1: 规模估计准确率 (只统计真正给出结论的事件)
+                        'size_estimate_accuracy': (
+                            float(np.mean([
+                                1.0 if r.get('size_error') == 0 else 0.0
+                                for r in self.collusion_detection_results
+                                if r.get('size_error') is not None]))
+                            if any(r.get('size_error') is not None
+                                   for r in self.collusion_detection_results) else None),
+                        # P1: ΔPCC 汇总
+                        'delta_pcc_stats': self._delta_pcc_stats(),
                         'by_collusion_size': {
-                            str(k): {'total': v['total'], 'correct': v['correct'],
-                                     'accuracy': float(v['correct'] / v['total'] * 100)}
-                            for k, v in sorted(by_K.items())
+                            f'{k}|{variant}': {
+                                'total': v['total'], 'correct': v['correct'],
+                                'accuracy': float(v['correct'] / v['total'] * 100)}
+                            for (k, variant), v in sorted(by_K.items())
                         },
                         'rounds': rounds_data,
                     }, f, indent=2, ensure_ascii=False)
@@ -1139,7 +1270,8 @@ class FederatedLearningOnChestMNIST(Experiment):
             f'历史最高 | Acc:{self.logs["highest_acc_ever"]:.4f}(AUC:{self.logs["auc_when_highest_acc"]:.4f}) | '
             f'AUC:{self.logs["highest_auc_ever"]:.4f}(Acc:{self.logs["acc_when_highest_auc"]:.4f})')
         end = time.time()
-        logging.info(f'训练耗时: {(end - start) / 60:.1f} 分钟')
+        self._train_minutes = (end - start) / 60
+        logging.info(f'训练耗时: {self._train_minutes:.1f} 分钟')
         
         # 最终内存清理
         self._cleanup_memory()
@@ -1169,21 +1301,42 @@ class FederatedLearningOnChestMNIST(Experiment):
                 'wm_norm', 'wm_rms', 'auth_norm',
                 # 自编码器性能
                 'autoencoder_performance',
-                # 泄露检测与三种噪声等级详细记录
-                'leakage_actual_client',
-                # 三种噪声等级详细记录
-                'leakage_noise1_detected', 'leakage_noise1_similarity_actual', 'leakage_noise1_similarity_detected', 'leakage_noise1_correct',
-                'leakage_noise2_detected', 'leakage_noise2_similarity_actual', 'leakage_noise2_similarity_detected', 'leakage_noise2_correct',
-                'leakage_noise3_detected', 'leakage_noise3_similarity_actual', 'leakage_noise3_similarity_detected', 'leakage_noise3_correct',
-                # 水印偏差检测
-                'watermark_actual_client', 'watermark_detected_client',
-                'watermark_similarity_actual', 'watermark_similarity_detected',
-                'watermark_detection_correct',
                 # 抗合谋归因（见证点子集匹配）
                 'collusion_actual_clients', 'collusion_detected_clients',
                 'collusion_estimated_size', 'collusion_attribution_correct',
+                # 归因质量 (P0)
+                'collusion_abstained', 'collusion_abstain_reason',
+                # ΔPCC 侵权评估 (P1)
+                'collusion_delta_pcc', 'collusion_pcc_perf_before',
+                'collusion_pcc_perf_after', 'collusion_pcc_tau',
+                'collusion_pcc_infringement',
             ]
-            df = pd.DataFrame(stats_rows, columns=columns)
+            # 先按固定列顺序整理, 再追加运行时动态产生的列
+            # (例如 collusion_K2_noise1_delta_pcc: 多档位/多规模的合谋记录)。
+            # 若直接 columns=columns, 这些动态列会被静默丢弃。
+            present = set()
+            for row in stats_rows:
+                present.update(row.keys())
+            extra_columns = sorted(present - set(columns))
+            # 剔除整列全空的可选列 (如未触发的 leakage_*/watermark_* 旧路径、
+            # 从未弃权时的 abstain_reason), 避免导出无意义的空列。
+            # 注意: 必须保留固定列中的基础训练指标, 因此只在"全为 None/NaN/空串"时剔除。
+            def _is_empty_col(name):
+                for row in stats_rows:
+                    v = row.get(name)
+                    if v is None:
+                        continue
+                    if isinstance(v, float) and v != v:  # NaN
+                        continue
+                    if isinstance(v, str) and not v.strip():
+                        continue
+                    return False
+                return True
+            empty_columns = [c for c in columns + extra_columns if _is_empty_col(c)]
+            if empty_columns:
+                logging.info(f'Excel 导出: 跳过 {len(empty_columns)} 个全空列 {empty_columns}')
+            kept_columns = [c for c in columns + extra_columns if c not in empty_columns]
+            df = pd.DataFrame(stats_rows, columns=kept_columns)
             now = datetime.now().strftime('%Y%m%d%H%M%S')
             excel_path = f'{self.args.save_excel_dir}/metrics_{self.model_name}_{self.dataset}_{now}.xlsx'
             df.to_excel(excel_path, index=False, engine='openpyxl')
@@ -1530,6 +1683,17 @@ class FederatedLearningOnChestMNIST(Experiment):
             'margin': None,
             'n_candidates': 0,
             'enabled': False,
+            # ---- P0: 归因质量诊断 ----
+            # 归因失败时, 区分"选错了人"与"弃权"至关重要:
+            #   弃权 = 证据不足, 算法主动不下结论;
+            #   选错 = 有结论但错了, 说明见证点区分度不够。
+            'abstained': False,
+            'abstain_reason': None,
+            'n_points': None,
+            'decoder': None,
+            # 规模推断的 V 形曲线 {r: 该规模下最优残差}
+            'per_size_error': None,
+            'size_error': None,
         }
         layout = self._load_witness_layout()
         if layout is None:
@@ -1564,10 +1728,10 @@ class FederatedLearningOnChestMNIST(Experiment):
             # design_K"与"运行时真正搜索的范围"始终一致。
             if auto_size:
                 k_search_cap = max_colluders or self._collusion_search_cap(layout)
-                est_k, _ = estimate_collusion_size_by_count(
+                est_k, est_err = estimate_collusion_size_by_count(
                     leaked_np, layout, max_colluders=k_search_cap)
                 if est_k is None:
-                    est_k, _ = estimate_collusion_size(
+                    est_k, est_err = estimate_collusion_size(
                         leaked_np, clients_np, layout.design,
                         max_colluders=k_search_cap)
                 diag['estimated_size'] = est_k
@@ -1581,6 +1745,18 @@ class FederatedLearningOnChestMNIST(Experiment):
             # 该路径对噪声与局部攻击更鲁棒，并且支持"弃权"。
             count_found, count_diag = decode_colluders_by_count(
                 leaked_np, clients_np, layout, max_colluders=k_search)
+
+            # P0: 无论成败, 先把计数解码的质量指标记下来,
+            # 否则归因失败时无法区分"弃权"和"选错"。
+            diag['abstained'] = bool(count_diag.get('abstained'))
+            diag['abstain_reason'] = count_diag.get('reason')
+            diag['n_points'] = count_diag.get('n_points')
+            if count_diag.get('per_size_error') is not None:
+                diag['per_size_error'] = {
+                    int(r): float(e) for r, e in count_diag['per_size_error'].items()
+                    if e is not None and np.isfinite(e)
+                }
+
             if count_diag.get('enabled') and not count_diag.get('abstained'):
                 diag['colluders'] = count_found
                 diag['error'] = count_diag.get('avg_error')
@@ -1588,7 +1764,6 @@ class FederatedLearningOnChestMNIST(Experiment):
                 diag['n_candidates'] = count_diag.get('n_candidates', 0)
                 diag['enabled'] = True
                 diag['decoder'] = 'count'
-                diag['n_points'] = count_diag.get('n_points')
                 logging.info(
                     f'[合谋检测] 识别出合谋者 = {count_found} '
                     f'(计数解码, 平均残差={count_diag.get("avg_error"):.4f}, '
@@ -1623,7 +1798,131 @@ class FederatedLearningOnChestMNIST(Experiment):
     # 合谋仿真：K 个客户端的定制模型/训练后模型做参数平均
     # ================================================================
 
-    def _simulate_collusion_leakage(self, epoch, idxs_users, local_ws=None):
+    def _average_models(self, models):
+        """对若干模型 state_dict 做等权参数平均（合谋威胁模型的基础操作）。
+
+        Args:
+            models: {client_id: model_state_dict}
+
+        Returns:
+            平均后的 state_dict；输入为空时返回 None。
+        """
+        if not models:
+            return None
+        keys = list(next(iter(models.values())).keys())
+        n = len(models)
+        avg = {}
+        for k in keys:
+            acc = None
+            for m in models.values():
+                v = m.get(k)
+                if not isinstance(v, torch.Tensor):
+                    continue
+                t = v.detach().clone().float()
+                acc = t if acc is None else acc + t
+            if acc is None:
+                continue
+            avg[k] = acc / n
+        return avg
+
+    def _add_noise_to_client_watermark(self, model_state, client_id, noise_scale):
+        """对指定客户端的专属水印区域 P_k 叠加高斯噪声。
+
+        与 grad_redu_exact_detect 分支的实现保持一致:
+        噪声标准差 = |水印参数均值| × noise_scale (相对幅度, 非绝对值),
+        因此不同模型/不同轮次之间可比。
+
+        Args:
+            model_state: 模型参数字典
+            client_id: 客户端 ID
+            noise_scale: 噪声尺度 (相对水印参数均值)
+
+        Returns:
+            加噪后的模型参数字典 (新字典, 不修改入参)
+        """
+        try:
+            from utils.key_matrix_utils import KeyMatrixManager
+            key_manager = KeyMatrixManager(self.args.key_matrix_path, args=self.args)
+
+            noisy_model = {k: (v.clone().detach() if isinstance(v, torch.Tensor) else v)
+                           for k, v in model_state.items()}
+
+            positions = key_manager.load_positions(client_id)
+            offset_map, _ = self._build_param_offset_map(model_state)
+
+            # 第一遍: 收集水印区域取值, 用来定噪声幅度
+            watermark_values = []
+            resolved = []
+            for param_name, global_idx in positions:
+                local_idx, actual_name = self._convert_global_to_local_idx(
+                    global_idx, param_name, noisy_model, offset_map)
+                if local_idx is None or actual_name is None:
+                    continue
+                resolved.append((actual_name, local_idx))
+                watermark_values.append(
+                    float(noisy_model[actual_name].view(-1)[local_idx].item()))
+
+            if watermark_values:
+                noise_std = max(float(np.mean(np.abs(watermark_values))) * noise_scale,
+                                1e-6)
+            else:
+                noise_std = noise_scale
+
+            # 第二遍: 注入噪声
+            for actual_name, local_idx in resolved:
+                flat = noisy_model[actual_name].view(-1)
+                flat[local_idx] = float(flat[local_idx].item()) + float(
+                    np.random.normal(0, noise_std))
+
+            return noisy_model
+        except Exception as e:  # noqa: BLE001
+            logging.warning(f'[合谋攻击] 加噪失败: {e}')
+            return model_state
+
+    def _fine_tune_colluder(self, model_state, dataloader, epochs, lr=None,
+                            current_epoch=0, client_id=None):
+        """让单个合谋者在自己的私有数据上微调若干轮。
+
+        在 self.model 上就地执行, 但**调用方必须先深拷贝返回结果**,
+        且整段运行在 isolated_rng 内, 不污染主任务的随机数流。
+
+        Args:
+            model_state: 起始模型 (下发的定制模型)
+            dataloader: 该客户端的本地训练数据加载器
+            epochs: 微调轮数
+            lr: 学习率; None 时沿用 self.lr
+            current_epoch: 当前全局轮次 (学习率调度用)
+            client_id: 该合谋者的客户端 ID。**必须传真实 ID**:
+                训练器用它计算"客户端自有水印切片"的编码器掩码,
+                传 None 会导致掩码计算失败、水印嵌入被跳过。
+
+        Returns:
+            微调后的 state_dict; 失败时返回 None
+        """
+        if epochs <= 0 or dataloader is None:
+            return None
+        try:
+            with isolated_rng():
+                self.model.load_state_dict(model_state)
+                base_lr = getattr(self, 'lr', None)
+                if lr is None and base_lr is None:
+                    base_lr = 0.01
+                local_w, _, _ = self.trainer.local_update(
+                    dataloader=dataloader,
+                    local_ep=epochs,
+                    lr=base_lr if lr is None else lr,
+                    client_id=client_id,
+                    current_epoch=current_epoch,
+                    total_epochs=self.epochs,
+                    skip_gradient_scaling=True,
+                )
+            return copy.deepcopy(local_w)
+        except Exception as e:  # noqa: BLE001
+            logging.warning(f'[合谋攻击] 微调失败: {e}')
+            return None
+
+    def _simulate_collusion_leakage(self, epoch, idxs_users, local_ws=None,
+                                   local_train_loader=None, K=None):
         """模拟多客户端合谋泄漏事件。
 
         威胁模型：K 个恶意客户端把各自收到的定制模型（训练前）或
@@ -1638,6 +1937,9 @@ class FederatedLearningOnChestMNIST(Experiment):
             epoch: 当前轮次
             idxs_users: 参与训练的客户端ID列表
             local_ws: 本地训练后的模型列表（post_training 阶段需要）
+            local_train_loader: {client_id: DataLoader}，finetune 攻击需要
+            K: 本次仿真的合谋规模；None 时取 args.collusion_size。
+               --collusion_sizes 给出多个规模时，调用方对每个 K 各调一次。
 
         Returns:
             leak_info 字典；本轮不进行合谋仿真时返回 None
@@ -1645,13 +1947,17 @@ class FederatedLearningOnChestMNIST(Experiment):
         if not getattr(self.args, 'enable_collusion_detection', False):
             return None
 
-        leak_interval = self.args.leak_interval
-        if leak_interval <= 0:
+        # 合谋攻击有独立间隔: 不必每轮都模拟 (默认每 10 轮一次)。
+        # 与 leak_interval 解耦, 单客户端泄漏的节奏不受影响。
+        collusion_interval = int(getattr(self.args, 'collusion_interval', 10) or 0)
+        if collusion_interval <= 0:
             return None
-        if (epoch + 1) % leak_interval != 0:
+        if (epoch + 1) % collusion_interval != 0:
             return None
 
-        K = max(2, int(getattr(self.args, 'collusion_size', 2)))
+        if K is None:
+            K = max(2, int(getattr(self.args, 'collusion_size', 2)))
+        K = max(2, int(K))
         if len(idxs_users) < K:
             logging.info(f'[合谋仿真] 参与客户端 {len(idxs_users)} < K={K}，跳过')
             return None
@@ -1679,30 +1985,70 @@ class FederatedLearningOnChestMNIST(Experiment):
                 if cid in colluders:
                     client_models[cid] = local_ws[i]
 
-        # 参数平均（合谋）
-        keys = list(next(iter(client_models.values())).keys())
-        colluded = {}
-        for k in keys:
-            acc = None
-            for cid in colluders:
-                v = client_models[cid][k]
-                if not isinstance(v, torch.Tensor):
-                    continue
-                t = v.detach().clone().float()
-                acc = t if acc is None else acc + t
-            if acc is None:
-                continue
-            colluded[k] = acc / len(colluders)
+        attack_mode = getattr(self.args, 'collusion_attack_mode', 'none')
 
-        # 威胁模型：**纯参数平均**。
-        #
-        # 合谋者只做等权参数平均，不加任何噪声、不做裁剪、不做后处理。
-        # 这是抗合谋水印的标准威胁模型：
-        #   - 见证点计数解码依赖 L[p] = (m_p/K)*e_p + (1-m_p/K)*b_p，
-        #     该等式只在"纯平均"下精确成立；
-        #   - 若允许合谋者加噪声，等式不再精确，规模推断会失准。
-        # 因此这里刻意**不提供**噪声攻击选项（曾经有
-        # --collusion_attack_mode gaussian_noise，已移除）。
+        # 各攻击档位下的"合谋者模型集合", 键为档位名:
+        #   none           -> {'none': ...}
+        #   finetune       -> {'finetune': ...}
+        #   gaussian_noise -> {'noise1': ..., 'noise2': ..., 'noise3': ...}
+        #   all            -> 以上全部 (同一个合谋者集合, 三种攻击并排对比)
+        variants = {}
+
+        run_finetune = attack_mode in ('finetune', 'all')
+        run_noise = attack_mode in ('gaussian_noise', 'all')
+        run_plain = attack_mode in ('none', 'all')
+        failed = []   # 微调失败的合谋者 (finetune 档位不可信时非空)
+
+        if run_plain:
+            variants['none'] = dict(client_models)
+
+        if run_finetune:
+            if local_train_loader is None:
+                logging.warning('[合谋攻击] 缺少本地数据加载器，跳过微调攻击')
+            else:
+                ft_epochs = int(getattr(self.args, 'collusion_ft_epochs', 10) or 0)
+                ft_lr = getattr(self.args, 'collusion_ft_lr', None)
+                tuned = {}
+                for cid in colluders:
+                    w = self._fine_tune_colluder(
+                        client_models[cid], local_train_loader[cid],
+                        ft_epochs, lr=ft_lr, current_epoch=epoch, client_id=cid)
+                    if w is None:
+                        failed.append(cid)
+                        tuned[cid] = client_models[cid]
+                    else:
+                        tuned[cid] = w
+                variants['finetune'] = tuned
+                if failed:
+                    # 不静默: 失败时该档位会退化成"纯平均", 数据会误导分析,
+                    # 因此显式告警并记录到 leak_info, 便于事后剔除。
+                    logging.warning(
+                        f'[合谋攻击] 微调失败于客户端 {failed}，这些合谋者退回原模型；'
+                        f'本次 finetune 档位的数据不可作为"微调攻击"结论')
+                logging.info(f'[合谋攻击] 每个合谋者在私有数据上微调 {ft_epochs} 轮 '
+                             f'(lr={ft_lr or getattr(self, "lr", None)})')
+
+        if run_noise:
+            noise_configs = getattr(self.args, 'collusion_noise_configs', {})
+            for level, scale in noise_configs.items():
+                variants[f'noise{level}'] = {
+                    cid: self._add_noise_to_client_watermark(m, cid, scale)
+                    for cid, m in client_models.items()
+                }
+            logging.info(f'[合谋攻击] 各合谋者在专属水印区域叠加高斯噪声, '
+                         f'三档 scale={list(noise_configs.values())}')
+
+        if not variants:
+            return None
+
+        # 对每个档位做参数平均（合谋）
+        colluded_by_variant = {name: (self._average_models(models) or {})
+                               for name, models in variants.items()}
+
+        # 威胁模型：主指标默认取 none (直接平均) 或 finetune, 噪声取中等强度。
+        primary_key = 'noise2' if 'noise2' in colluded_by_variant else next(
+            iter(colluded_by_variant))
+        colluded = colluded_by_variant[primary_key]
 
         leak_info = {
             'round': epoch + 1,
@@ -1710,39 +2056,155 @@ class FederatedLearningOnChestMNIST(Experiment):
             'leak_stage': stage,
             'colluders': colluders,
             'K': K,
+            'attack_mode': attack_mode,
             'model_params': colluded,
             'client_models': client_models,
+            # 各攻击档位的平均模型, 供逐档归因
+            'attacked_models': colluded_by_variant,
+            # 微调失败的合谋者 (非空时 finetune 档位不可信)
+            'finetune_failed_clients': failed,
+            # ΔPCC 的基准: 合谋者"各自定制模型"的平均。
+            # pre_training 阶段它与纯平均的 colluded 完全相同 (ΔPCC=0,
+            # 说明没有额外破坏); 攻击档位下两者之差即攻击的额外影响。
+            'colluded_baseline': self._average_models(
+                {cid: self.customized_models[cid]
+                 for cid in colluders if cid in self.customized_models}
+            ) if self.customized_models else None,
         }
 
         logging.info(f'[合谋仿真] 第 {epoch + 1} 轮 - 客户端 {colluders} '
-                     f'(K={K}, {stage}) 合谋发布参数平均值')
+                     f'(K={K}, {stage}, 攻击={attack_mode}) 合谋发布参数平均值')
 
         return leak_info
 
+    def _get_delta_pcc_evaluator(self):
+        """获取 ΔPCC 评估器 (懒加载)。不可用时返回 None。"""
+        if not self._delta_pcc_enabled:
+            return None
+
+        if self._delta_pcc_evaluator is None:
+            try:
+                from utils.main_delta_pcc import DeltaPCCEvaluator
+
+                self._delta_pcc_evaluator = DeltaPCCEvaluator(
+                    key_matrix_path=self.args.key_matrix_path,
+                    autoencoder_weights_dir=os.path.join('save', 'autoencoder'),
+                    model=self.model,
+                    perf_fail_ratio=getattr(self.args, 'perf_fail_ratio', 0.5),
+                    tau_abs=getattr(self.args, 'tau_abs', 0.01),
+                    data_root=getattr(self.args, 'data_root', './data'),
+                )
+            except Exception as e:  # noqa: BLE001
+                logging.warning(f'初始化 ΔPCC 评估器失败: {e}')
+                self._delta_pcc_evaluator = None
+
+        return self._delta_pcc_evaluator
+
+    def _evaluate_delta_pcc(self, baseline_state, target_state, label=''):
+        """计算 ΔPCC 并记录日志 (失败返回 None, 不中断训练)。"""
+        evaluator = self._get_delta_pcc_evaluator()
+        if evaluator is None:
+            return None
+
+        result = evaluator.evaluate(baseline_state, target_state, model=self.model)
+        if result is None:
+            return None
+
+        logging.info(f'[ΔPCC] {label} ΔPCC={result["delta_pcc"]:.6f} '
+                     f'(perf {result["perf_before"]:.4f} -> {result["perf_after"]:.4f}, '
+                     f'τ={result["tau"]:.4f}) -> {result["result_text"]}')
+        return result
+
+    def _delta_pcc_stats(self):
+        """汇总所有合谋事件的 ΔPCC。
+
+        只统计真正算出 ΔPCC 的事件；一个都没有时返回 None，
+        避免对空列表求均值得到 nan。
+        """
+        vals, flags = [], []
+        for r in self.collusion_detection_results:
+            dp = r.get('delta_pcc')
+            if not dp:
+                continue
+            v = dp.get('delta_pcc')
+            if v is not None:
+                vals.append(float(v))
+            if dp.get('is_infringement') is not None:
+                flags.append(1.0 if dp['is_infringement'] else 0.0)
+        if not vals and not flags:
+            return None
+        return {
+            'mean': float(np.mean(vals)) if vals else None,
+            'min': float(np.min(vals)) if vals else None,
+            'max': float(np.max(vals)) if vals else None,
+            'infringement_rate': float(np.mean(flags)) if flags else None,
+        }
+
     def _detect_collusion_leakage(self, leak_info, idxs_users):
-        """对合谋泄漏事件做归因，识别出是哪 K 个客户端合谋。
+        """对合谋泄漏事件做归因。
+
+        不同攻击方式下的档位不同:
+          - none           -> 只有一个档位 ('none')
+          - finetune       -> 只有一个档位 ('finetune')
+          - gaussian_noise -> 三个档位 ('noise1'/'noise2'/'noise3')
+
+        每个档位各写一条记录到 ``self.collusion_detection_results``,
+        便于在 Excel 里按 ``collusion_attack_variant`` 分组统计。
 
         Args:
             leak_info: 合谋泄漏信息字典
             idxs_users: 参与训练的客户端ID列表
 
         Returns:
-            检测结果字典（已追加到 self.collusion_detection_results）
+            主档位的检测结果字典
         """
+        variants = leak_info.get('attacked_models') or {
+            'none': leak_info.get('model_params')}
+        primary = 'noise2' if 'noise2' in variants else next(iter(variants))
+
+        primary_result = None
+        for variant, leak_model in variants.items():
+            result = self._detect_one_collusion(
+                leak_info, idxs_users, variant, leak_model)
+            if variant == primary:
+                primary_result = result
+        return primary_result
+
+    def _detect_one_collusion(self, leak_info, idxs_users, variant, leak_model):
+        """对单个攻击档位的泄漏模型做归因并记录。"""
         result = {
             'round': leak_info.get('round'),
             'leak_stage': leak_info.get('leak_stage'),
+            'collusion_size': leak_info.get('K'),
+            'attack_mode': leak_info.get('attack_mode', 'none'),
+            'attack_variant': variant,
             'actual_colluders': leak_info.get('colluders', []),
             'detected_colluders': [],
             'is_correct': False,
             'estimated_size': None,
             'error': None,
             'margin': None,
+            # ---- P0: 归因质量 ----
+            'abstained': False,
+            'abstain_reason': None,
+            'n_points': None,
+            'decoder': None,
+            'per_size_error': None,
+            # ---- P1: 规模估计误差 ----
+            'size_error': None,
+            # ---- P1: ΔPCC (合谋攻击对水印完整性的破坏程度) ----
+            'delta_pcc': None,
         }
 
         try:
             # 服务器持有的各客户端模型（用于匹配）
             # 合谋者用其真实模型，其余用定制模型（服务器本就知道定制模型）
+            #
+            # 注意: 计数解码 (decode_colluders_by_count) 只用 layout.A 与
+            # 泄漏模型的见证点取值, client_models 仅提供候选 ID 列表,
+            # 因此这个候选池不污染 v2 路径的结论。但 v1 残差匹配
+            # (decode_colluders) 与 estimate_collusion_size 会读取候选向量,
+            # 混入合谋者真实模型会让这些回退路径产生偏差。
             client_models = {}
             for cid in idxs_users:
                 if cid in leak_info.get('client_models', {}):
@@ -1750,25 +2212,45 @@ class FederatedLearningOnChestMNIST(Experiment):
                 elif cid in self.customized_models:
                     client_models[cid] = self.customized_models[cid]
 
-            diag = self._detect_colluders(
-                leak_info['model_params'], client_models, auto_size=True)
+            diag = self._detect_colluders(leak_model, client_models, auto_size=True)
 
             result['detected_colluders'] = diag.get('colluders', [])
             result['estimated_size'] = diag.get('estimated_size')
             result['error'] = diag.get('error')
             result['margin'] = diag.get('margin')
+            result['abstained'] = diag.get('abstained', False)
+            result['abstain_reason'] = diag.get('abstain_reason')
+            result['n_points'] = diag.get('n_points')
+            result['decoder'] = diag.get('decoder')
+            result['per_size_error'] = diag.get('per_size_error')
+            if result['estimated_size'] is not None and result['actual_colluders']:
+                result['size_error'] = (int(result['estimated_size'])
+                                        - len(result['actual_colluders']))
             result['is_correct'] = (set(result['detected_colluders'])
                                     == set(result['actual_colluders']))
+
+            # ---- ΔPCC: 合谋平均对水印完整性的破坏程度 ----
+            # 基准 = 各合谋者定制模型的平均 (即"未做任何攻击"的理论泄漏模型);
+            # 目标 = 该档位实际用于归因的泄漏模型。
+            # 与 Mode A/B 的 ΔPCC 同一标尺, 可横向对比。
+            baseline = leak_info.get('colluded_baseline')
+            if baseline is not None:
+                result['delta_pcc'] = self._evaluate_delta_pcc(
+                    baseline, leak_model,
+                    label=f"轮次{leak_info.get('round')} 档位{variant} "
+                          f"合谋K={len(result['actual_colluders'])}"
+                )
         except Exception as e:
-            logging.warning(f'[合谋检测] 归因失败: {e}')
+            logging.warning(f'[合谋检测] 归因失败 ({variant}): {e}')
             result['error'] = str(e)
 
-        status = '✓' if result['is_correct'] else '✗'
+        status = '✓' if result['is_correct'] else ('∅' if result['abstained'] else '✗')
         logging.info(
-            f"[合谋归因] 轮次{result['round']} | "
+            f"[合谋归因] 轮次{result['round']} 档位{variant} | "
             f"实际{result['actual_colluders']} | "
             f"检出{result['detected_colluders']} "
-            f"(估计规模={result['estimated_size']}) {status}"
+            f"(估计规模={result['estimated_size']}, 解码={result['decoder']}) {status}"
+            + (f" 弃权原因: {result['abstain_reason']}" if result['abstained'] else '')
         )
 
         self.collusion_detection_results.append(result)

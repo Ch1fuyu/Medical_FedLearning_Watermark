@@ -96,8 +96,8 @@ python generate_all_key_matrices.py
 
 ```
 抗合谋分支（profile=collusion）共 6 个规格:
-  · chestmnist  alexnet  client_num=10   design_K=3
-  · chestmnist  resnet   client_num=10   design_K=3
+  · chestmnist  alexnet  client_num=7    design_K=3
+  · chestmnist  resnet   client_num=7    design_K=3
   · cifar10     alexnet  client_num=10   design_K=3
   · cifar10     resnet   client_num=10   design_K=3
   · cifar100    alexnet  client_num=10   design_K=3
@@ -290,21 +290,23 @@ python main.py \
 > 然后 `python main.py` 即可（不用敲任何命令行参数）。
 > 见 `docs/REPRODUCE_COLLUSION.md` 第 7 节。
 
-`--collusion_only` 一键完成四件事：
+`--collusion_only` 一键完成三件事：
 
 1. 关闭单客户端泄漏仿真；
 2. 关闭泄漏源追踪；
-3. 开启合谋检测与归因；
-4. 切到 `collusion` profile + 开启水印区域冻结。
+3. 开启合谋检测与归因，并切到 `collusion` profile。
+
+> 水印区域**不再冻结**：见证点的跨轮固定由“服务器每轮下发时重写 + 客户端训练后硬覆盖”保证，
+> 水印区保护仍使用梯度缩放（`--watermark_grad_target_ratio`）。训练期冻结会污染 Adam 动量、
+> 使主任务精度下降约 8 个百分点，且与梯度缩放互斥。
 
 ### 预期输出
 
 ```
-🔒 抗合谋评测模式：已关闭单客户端泄漏仿真与追踪，开启合谋检测，已自动开启水印区域冻结
+🔒 抗合谋评测模式：已关闭单客户端泄漏仿真与追踪，开启合谋检测，使用梯度缩放保护水印区域
 🔑 见证点密钥: save\keys\witness_secret_collusion.key (已存在, fingerprint=518ab5a1bd75e65d)
 📋 抗合谋配置: K=3, model=alexnet -> client_num=10, dataset=cifar10, design_K=3 (归因搜索上限 5)
 ✅ 找到密钥矩阵目录: save/key_matrix_collusion_cifar10/alexnet/client10
-✅ 水印冻结已启用, 见证点区域 945 个位置
 ==> 泄漏评测模式: 仅合谋泄漏（单客户端泄漏已关闭）
     抗合谋规格: client_num=10 | model_name=alexnet | design_K=3 | 搜索上限=5
 [见证点] 第 1 轮已为 10 个客户端 嵌入见证点水印 (v=21, G=45)
@@ -381,7 +383,7 @@ cifar100   -> save/key_matrix_collusion_cifar100   + config/collusion_presets_ci
 | 文件 | 内容 |
 |---|---|
 | `save/collusion/collusion_attribution_{model}_{dataset}_{ts}.json` | 逐轮归因结果、准确率、按 K 分组统计 |
-| `save/excel/metrics_{model}_{dataset}_{ts}.xlsx` | 含 `collusion_actual_clients` / `collusion_detected_clients` / `collusion_estimated_size` / `collusion_attribution_correct` 列 |
+| `save/excel/metrics_{model}_{dataset}_{ts}.xlsx` | 含 `collusion_actual_clients` / `collusion_detected_clients` / `collusion_estimated_size` / `collusion_attribution_correct` 列；多档位/多规模时另有 `collusion_K<K>_<variant>_*` 列（每个 K 的合谋者身份、攻击前性能与 τ 只记一次在 `collusion_K<K>_*`）。攻击模式、规模与档位列表写在结果 JSON 与文件名中，不再逐行重复入表；整列全空的列会在导出时自动跳过 |
 | `save/{model}/{dataset}/*_enhanced.pkl` | 训练日志 + 最优模型权重 |
 | `logs/console.logs` | 完整运行日志 |
 
@@ -410,21 +412,44 @@ cifar100   -> save/key_matrix_collusion_cifar100   + config/collusion_presets_ci
 在训练后没有被覆盖回权威值 —— 检查 `utils/trainer_private_enhanced.py` 里的
 `_restore_watermark_after_training` 是否被调用（它必须在 DP 噪声之后执行）。
 
+### Q: 一次训练能同时评测多个合谋规模吗？
+
+可以。用 `--collusion_sizes "2,3"`：每轮对每个 K 各抽一组合谋者、各做一次归因，
+共享同一条联邦训练轨迹。这样"模型 2 种 × 数据集 3 种 × 客户端数 3 种"仍是
+18 次训练，不必因为多一个 K 维度翻倍成 36 次。
+
+Excel 中每个 K 的记录写成 `collusion_K<K>_<档位>_*` 列，
+JSON 的 `by_collusion_size` 以 `"<K>|<档位>"` 为键。
+
+注意：`--collusion_sizes` 给出时，配置表按其中**第一个** K 解析
+`client_num` 与密钥矩阵目录（同一次运行只有一套密钥矩阵）。
+
 ### Q: 抗合谋支持噪声攻击吗？
 
-**不支持，这是刻意设计的。** 抗合谋的威胁模型是**纯参数平均**：
-合谋者只做等权参数平均，不加噪声、不裁剪、不做后处理。
+**支持，三种合谋攻击场景可分别实验**（`--collusion_attack_mode`）：
 
-原因：见证点计数解码依赖等式
+| 模式 | 合谋者在平均前的动作 | 记录档位 |
+|---|---|---|
+| `none`（默认） | 直接等权参数平均 | `none` |
+| `finetune` | 各自在私有数据上微调 `--collusion_ft_epochs` 轮（默认 10） | `finetune` |
+| `gaussian_noise` | 各自在专属水印区域叠加高斯噪声 | `noise1/2/3` |
+
+噪声尺度语义与单客户端泄漏一致：标准差 = |水印参数均值| × scale，
+三档由 `--collusion_noise_weak/medium/strong` 控制（默认 0.01 / 0.05 / 0.10）。
+
+**注意**：计数解码依赖等式
 
 ```
 L[p] = (m_p / K) * e_p + (1 - m_p / K) * b_p
 ```
 
-该等式只在**纯平均**下精确成立。允许合谋者加噪声会让等式失效，
-规模推断随之失准。因此 `--collusion_attack_mode` 选项已被移除。
+该等式只在**纯平均**下精确成立。`finetune` / `gaussian_noise` 模式会让它
+近似失效，规模推断的准确率下降是**预期中的实验结果**（这正是要测量的
+"攻击下还能不能揪出合谋者"），而不是 bug。每个档位都会单独记一条归因
+记录，`collusion_K<K>_<variant>_*` 列可直接按档位对比（档位列表也写在
+结果 JSON 的 `experiment_info.collusion_attack_mode` 中）。
 
-（单客户端泄漏追踪那条线仍保留 `--leak_attack_mode` 与 `--leak_noise_*`，
+（单客户端泄漏追踪那条线另有 `--leak_attack_mode` 与 `--leak_noise_*`，
 那是另一套威胁模型，与抗合谋互斥。）
 
 ### Q: 想跑"泄漏追踪"实验（带噪声攻击）

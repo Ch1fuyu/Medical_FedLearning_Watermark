@@ -21,11 +21,16 @@
     密钥矩阵从 ``save/key_matrix/<model>/client<N>`` 读取。
 
 ``MODE = 'collusion'``（抗合谋）
-    扫数据集 × 模型 × **合谋规模 K**。
-    注意：抗合谋模式下 ``client_num`` 由**抗合谋配置表**权威决定
-    （``config/collusion_presets*.json``），命令行给的 ``--client_num``
-    会被覆盖 —— 这是设计如此，因为密钥矩阵目录与 (K, 模型) 必须配套。
-    所以抗合谋模式的遍历维度是 K，而不是 client_num。
+    扫数据集 × 模型 × **客户端数**，每个组合在同一次训练里评测
+    K=2/3 与三种攻击方式（纯平均 / 私有微调 / 三档水印加噪）。
+
+    ``--client_num`` 显式给出时以命令行为准（用于 7/13/21 对比）；
+    不给出时由**抗合谋配置表**决定（``config/collusion_presets*.json``，
+    当前 K=2/3 的默认值是 7）。密钥矩阵目录必须与客户端数配套，
+    即 ``<base>/<model>/client<N>`` 需要已生成。
+
+    合谋规模 K=1 退化为单客户端泄漏追踪，已在 grad_redu_exact_detect
+    分支评测，因此本脚本只跑 K=2/3。
 
 用法
 ----
@@ -58,7 +63,8 @@ MAIN_PY_PATH = PROJECT_ROOT / 'main.py'
 #
 # 两种模式：
 #   'baseline' : 普通水印基线，扫 数据集 × 模型 × 客户端数
-#   'collusion': 抗合谋，扫 数据集 × 模型 × 合谋规模 K
+#   'collusion': 抗合谋，扫 数据集 × 模型 × 客户端数
+#                （每次训练内同时评测 K=2/3 与三种攻击方式）
 # ======================================================================
 
 #: 实验模式：'baseline' | 'collusion'
@@ -75,14 +81,25 @@ BASE_CONFIG = {
 }
 
 # ---- 遍历维度 ----
-DATASETS = ['cifar10', 'cifar100']
+DATASETS = ['chestmnist']
 MODELS = ['alexnet', 'resnet']
 
 #: 'baseline' 模式：客户端数（直接传给 --client_num）
 CLIENT_NUMS = ['5', '10', '20']
 
-#: 'collusion' 模式：合谋规模 K（传给 --collusion_size）
-COLLUSION_SIZES = ['3']
+#: 'collusion' 模式：客户端数。
+#: 抗合谋配置表给出的是该 (K, 模型) 的**默认**客户端数（7），
+#: 这里显式传 --client_num 时以命令行为准（用于 7/13/21 的对比实验）。
+COLLUSION_CLIENT_NUMS = ['7', '13', '21']
+
+#: 'collusion' 模式：合谋规模 K。
+#: K=1 退化为单客户端泄漏追踪（已在 grad_redu_exact_detect 分支评测），
+#: 因此这里只跑 K=2 / K=3。
+COLLUSION_SIZES = ['2', '3']
+
+#: 'collusion' 模式：攻击方式。
+#: 'all' = 同一次训练里并排评测 纯平均 / 私有微调 / 三档水印加噪。
+COLLUSION_ATTACK_MODE = 'all'
 
 
 def build_experiments(mode):
@@ -112,22 +129,27 @@ def build_experiments(mode):
         # 抗合谋：--collusion_only 一键切到抗合谋评测模式
         # (关闭单客户端泄漏、开启合谋检测、切换密钥矩阵目录)
         #
-        # 注意：这里**不传** --client_num —— 抗合谋模式下客户端数由
-        # 抗合谋配置表 (config/collusion_presets*.json) 决定，
-        # 命令行给了也会被覆盖。遍历维度因此是合谋规模 K。
+        # 一次训练内同时评测 K=2/3 与三种攻击方式：
+        #   --collusion_sizes 2,3      -> 每 10 轮对每个 K 各做一次仿真与归因
+        #   --collusion_attack_mode all -> 纯平均 / 微调 / 三档噪声并排记录
+        #
+        # --client_num 显式给出时以命令行为准（7/13/21 对比），
+        # 不给出则由 config/collusion_presets*.json 决定（默认 7）。
         return [
             {
-                'name': f'{ds}_{model}_K{k}',
+                'name': f'{ds}_{model}_{n}clients_all-attacks',
                 **BASE_CONFIG,
                 '--dataset': ds,
                 '--model_name': model,
+                '--client_num': n,
                 '--collusion_only': '',
-                '--collusion_size': k,
+                '--collusion_sizes': ','.join(COLLUSION_SIZES),
+                '--collusion_attack_mode': COLLUSION_ATTACK_MODE,
                 '--collusion_leak_stage': 'post_training',
             }
             for ds in DATASETS
             for model in MODELS
-            for k in COLLUSION_SIZES
+            for n in COLLUSION_CLIENT_NUMS
         ]
 
     raise ValueError(f"未知 MODE: {mode!r}（支持 'baseline' / 'collusion'）")
@@ -265,9 +287,10 @@ def main():
     print(f"（实验配置中心 EXPERIMENT_CONFIG 已通过 --no_config_center 关闭）")
     if mode == 'collusion':
         print("-" * 50)
-        print("注意: 抗合谋模式下 client_num 由抗合谋配置表决定"
-              "(config/collusion_presets*.json)，")
-        print("      命令行传 --client_num 也会被覆盖，因此遍历维度是合谋规模 K。")
+        print("注意: 抗合谋模式下密钥矩阵目录必须与客户端数配套 "
+              "(<base>/<model>/client<N>)，")
+        print("      --client_num 显式给出时以命令行为准，否则由配置表决定。")
+        print("      每次训练内同时评测 K=2/3 与三种攻击方式。")
     print("-" * 50)
 
     if args.dry_run:

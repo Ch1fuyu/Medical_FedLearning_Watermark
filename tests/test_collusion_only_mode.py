@@ -17,7 +17,7 @@ PY = r"D:\Environment\anaconda\envs\Med_FL_WM\python.exe"
 PROBE = """
 import sys
 sys.path.insert(0, r'{root}')
-sys.argv = [{script!r}] + {extra!r} + ['--client_num', '5', '--model_name', 'alexnet',
+sys.argv = [{script!r}] + {extra!r} + {client_args!r} + ['--model_name', 'alexnet',
                               '--dataset', {dataset!r}]
 from utils.args import parser_args
 a = parser_args()
@@ -35,8 +35,15 @@ print('R|' + repr({{
 """
 
 
-def probe(extra, dataset='chestmnist', script='x'):
-    code = PROBE.format(root=ROOT, extra=extra, dataset=dataset, script=script)
+def probe(extra, dataset='chestmnist', script='x', client_num=None):
+    """运行参数探针。
+
+    client_num 为 None 时不传 --client_num（用 argparse 默认值 5，
+    抗合谋模式下则由配置表决定）；给出时显式传参，验证命令行优先。
+    """
+    client_args = ['--client_num', str(client_num)] if client_num is not None else []
+    code = PROBE.format(root=ROOT, extra=extra, dataset=dataset,
+                        script=script, client_args=client_args)
     r = subprocess.run([PY, "-c", code], capture_output=True, text=True,
                        cwd=ROOT, encoding="utf-8", errors="replace")
     for line in r.stdout.splitlines():
@@ -89,6 +96,7 @@ def test_explicit_missing_dir_exits():
     # 显式指定了不存在的目录 -> 应该退出并说明，而不是带着坏配置继续跑
     r = subprocess.run(
         [PY, "-c", PROBE.format(root=ROOT, dataset='chestmnist', script='x',
+                                 client_args=[],
                                  extra=["--collusion_only",
                                         "--key_matrix_dir", "save/mykeymatrix"])],
         capture_output=True, text=True, cwd=ROOT,
@@ -104,6 +112,7 @@ def test_dataset_mismatch_exits():
     # 目录是 cifar10 生成的，但用了 chestmnist 配置表 -> 应退出并说明
     r = subprocess.run(
         [PY, "-c", PROBE.format(root=ROOT, dataset='chestmnist', script='x',
+                                 client_args=[],
                                  extra=["--collusion_only",
                                         "--key_matrix_dir",
                                         "save/key_matrix_collusion_cifar10"])],
@@ -143,7 +152,11 @@ def test_config_center_applies_without_switch():
     d = probe([], dataset='cifar10', script='main.py')
     print("  %s" % d)
     assert d['collusion_only'] is True, "配置中心未生效（collusion_only）"
-    assert d['epochs'] == 3, f"配置中心的 epochs 未生效: {d['epochs']}"
+    # 期望值直接取自配置中心，避免手改配置后测试写死值过期
+    sys.path.insert(0, ROOT)
+    from utils.args import EXPERIMENT_CONFIG
+    assert d['epochs'] == EXPERIMENT_CONFIG['epochs'], \
+        f"配置中心的 epochs 未生效: {d['epochs']}"
     print("  [OK] 不加开关时配置中心正常生效")
 
 

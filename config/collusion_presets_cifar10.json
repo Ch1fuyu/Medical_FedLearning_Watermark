@@ -20,41 +20,112 @@
     "      --key_matrix_dir save/key_matrix_collusion_cifar10 \\",
     "      --collusion_size_configs config/collusion_presets_cifar10.json"
   ],
-
   "2": {
-    "resnet":  {"client_num": 10, "dataset": "cifar10", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "cifar10", "design_K": 3}
+    "resnet": {
+      "client_num": 7,
+      "dataset": "cifar10",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 7,
+      "dataset": "cifar10",
+      "design_K": 3
+    }
   },
   "3": {
-    "resnet":  {"client_num": 10, "dataset": "cifar10", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "cifar10", "design_K": 3}
+    "resnet": {
+      "client_num": 7,
+      "dataset": "cifar10",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 7,
+      "dataset": "cifar10",
+      "design_K": 3
+    }
   },
   "4": {
-    "resnet":  {"client_num": 10, "dataset": "cifar10", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "cifar10", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    }
   },
   "5": {
-    "resnet":  {"client_num": 10, "dataset": "cifar10", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "cifar10", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    }
   },
   "6": {
-    "resnet":  {"client_num": 10, "dataset": "cifar10", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "cifar10", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    }
   },
   "7": {
-    "resnet":  {"client_num": 10, "dataset": "cifar10", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "cifar10", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    }
   },
   "8": {
-    "resnet":  {"client_num": 10, "dataset": "cifar10", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "cifar10", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    }
   },
   "9": {
-    "resnet":  {"client_num": 10, "dataset": "cifar10", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "cifar10", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    }
   },
   "10": {
-    "resnet":  {"client_num": 10, "dataset": "cifar10", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "cifar10", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "cifar10",
+      "design_K": 3
+    }
   }
 }

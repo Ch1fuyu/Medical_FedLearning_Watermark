@@ -65,6 +65,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 from dataclasses import dataclass, field
 from itertools import combinations
@@ -942,7 +943,12 @@ def find_witness_layout(key_matrix_path: str,
     if not key_matrix_path:
         return None
     candidates = [os.path.join(key_matrix_path, "witness_layout.json")]
-    if client_num is not None:
+    # key_matrix_path 本身可能已经是 <base>/<model>/client<N>。
+    # 此时不要再拼 client<N>（会变成 client7/client7 而永远匹配不到，
+    # 进而回退到别的客户端数目录，悄悄用错布局）。
+    basename = os.path.basename(os.path.normpath(key_matrix_path))
+    already_client_dir = bool(re.match(r'^client\d+$', basename))
+    if client_num is not None and not already_client_dir:
         candidates.append(os.path.join(key_matrix_path, f"client{client_num}",
                                        "witness_layout.json"))
         if model_type:

@@ -37,44 +37,121 @@
     "         --collusion_K <design_K> --dataset <dataset>",
     "  3. 确认布局的 secret_id 与密钥文件一致 (save/keys/witness_secret_collusion.key)。",
     "",
+    "客户端数约定 (与现有方案的实验对齐):",
+    "  - K=2 / K=3 固定使用 client_num=7 (Singer v=q^2+q+1 = 7);",
+    "  - 需要 13 / 21 客户端时, 用 --client_num 显式覆盖, 并确保对应",
+    "    密钥矩阵目录 <base>/<model>/client13 (或 client21) 已生成。",
+    "  - K=1 退化为单客户端泄漏追踪, 已在 grad_redu_exact_detect 分支评测, 本分支不重复。",
+    "",
     "注意: 见证点计数解码对任意 K <= client_num 都成立(代数精确解),",
     "      因此即便布局 design.K 偏小, 运行时也会自动放宽搜索上界并告警, 不会静默失败。"
   ],
-
   "2": {
-    "resnet":  {"client_num": 10, "dataset": "chestmnist", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "chestmnist", "design_K": 3}
+    "resnet": {
+      "client_num": 7,
+      "dataset": "chestmnist",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 7,
+      "dataset": "chestmnist",
+      "design_K": 3
+    }
   },
   "3": {
-    "resnet":  {"client_num": 10, "dataset": "chestmnist", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "chestmnist", "design_K": 3}
+    "resnet": {
+      "client_num": 7,
+      "dataset": "chestmnist",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 7,
+      "dataset": "chestmnist",
+      "design_K": 3
+    }
   },
   "4": {
-    "resnet":  {"client_num": 10, "dataset": "chestmnist", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "chestmnist", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    }
   },
   "5": {
-    "resnet":  {"client_num": 10, "dataset": "chestmnist", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "chestmnist", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    }
   },
   "6": {
-    "resnet":  {"client_num": 10, "dataset": "chestmnist", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "chestmnist", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    }
   },
   "7": {
-    "resnet":  {"client_num": 10, "dataset": "chestmnist", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "chestmnist", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    }
   },
   "8": {
-    "resnet":  {"client_num": 10, "dataset": "chestmnist", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "chestmnist", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    }
   },
   "9": {
-    "resnet":  {"client_num": 10, "dataset": "chestmnist", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "chestmnist", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    }
   },
   "10": {
-    "resnet":  {"client_num": 10, "dataset": "chestmnist", "design_K": 3},
-    "alexnet": {"client_num": 10, "dataset": "chestmnist", "design_K": 3}
+    "resnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    },
+    "alexnet": {
+      "client_num": 10,
+      "dataset": "chestmnist",
+      "design_K": 3
+    }
   }
 }

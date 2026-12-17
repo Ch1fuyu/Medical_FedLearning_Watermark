@@ -1,7 +1,8 @@
 import argparse
+import logging
 import os
 import sys
-from typing import Dict, Any
+from typing import Dict, Any, List
 
 
 # ====================================================================
@@ -32,10 +33,10 @@ EXPERIMENT_CONFIG: Dict[str, Any] = {
     'in_channels': None,           # None = 按 dataset 预设
 
     # ---------------- 联邦学习 ----------------
-    'epochs': 3,                   # 通信轮数 R
-    'local_ep': 1,                 # 每客户端本地轮数 E
+    'epochs': 2,                   # 通信轮数 R
+    'local_ep': 2,                 # 每客户端本地轮数 E
     'batch_size': 128,             # 本地批大小 B
-    'client_num': 10,              # 客户端数（抗合谋模式下由配置表决定）
+    'client_num': 13,              # 客户端数（抗合谋模式下由配置表决定）
     'frac': 1.0,                   # 每轮参与比例 C
     'iid': True,                   # IID 数据划分
 
@@ -49,9 +50,14 @@ EXPERIMENT_CONFIG: Dict[str, Any] = {
     # ---------------- 抗合谋评测（见证点）----------------
     # 这是本分支的主实验。
     'collusion_only': True,        # 一键切到抗合谋评测模式
-    'collusion_size': 3,           # 仿真的合谋规模 K
+    'collusion_size': 3,           # 仿真的合谋规模 K (兼容旧配置)
+    'collusion_sizes': '2,3',      # 同时评测的合谋规模, 逗号分隔 (优先于 collusion_size)
+    'collusion_interval': 5,      # 每 N 轮模拟一次合谋攻击
+    'collusion_attack_mode': 'all',  # none / finetune / gaussian_noise / all
+    'collusion_ft_epochs': 10,     # finetune 模式: 每个合谋者的微调轮数
     'collusion_leak_stage': 'post_training',   # pre_training / post_training
-    # 威胁模型 = 纯参数平均（不提供噪声攻击选项）
+    # 三种合谋攻击 (纯平均 / 私有微调 / 水印区加噪) 的并排评测,
+    # 各档位的 ΔPCC 会分别记录到 Excel 的 collusion_K<K>_<档位>_* 列。
     # None = 按 profile + dataset 自动推导:
     #   chestmnist -> save/key_matrix_collusion
     #   其他        -> save/key_matrix_collusion_<dataset>
@@ -360,6 +366,38 @@ def _check_model_compatibility(args, spec) -> None:
     # 覆盖了这种情况（旧目录同样有 key_matrix.pth）。
 
 
+def _parse_collusion_sizes(args) -> List[int]:
+    """解析本次训练要评测的合谋规模列表。
+
+    ``--collusion_sizes "2,3"`` 优先于 ``--collusion_size``；
+    未给出时退化为单元素列表 ``[args.collusion_size]``。
+    同一规模只保留一次，且必须 >= 2（K=1 是单客户端泄漏追踪）。
+    """
+    raw = getattr(args, 'collusion_sizes', None)
+    if not raw:
+        return [max(2, int(getattr(args, 'collusion_size', 2)))]
+
+    sizes = []
+    for part in str(raw).split(','):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            k = int(part)
+        except ValueError:
+            raise ArgConfigError(
+                f'--collusion_sizes 只能包含整数, 实际为 {part!r}') from None
+        if k < 2:
+            raise ArgConfigError(
+                f'--collusion_sizes 中的规模必须 >= 2 (K=1 退化为单客户端泄漏追踪), '
+                f'实际 {k}')
+        if k not in sizes:
+            sizes.append(k)
+    if not sizes:
+        raise ArgConfigError('--collusion_sizes 解析后为空, 例如 "2,3"')
+    return sizes
+
+
 def _resolve_collusion_spec(args) -> None:
     """按 (合谋规模 K, 模型类型) 从配置表解析密钥矩阵规格，并写回 args。
 
@@ -389,11 +427,31 @@ def _resolve_collusion_spec(args) -> None:
             args.collusion_size_configs = default_collusion_presets_path(
                 args.dataset)
 
+        # 多规模评测：--collusion_sizes "2,3" 时, 用第一个规模解析规格,
+        # 并在运行时对每个规模各做一次合谋仿真与归因。
+        args.collusion_eval_sizes = _parse_collusion_sizes(args)
+        # 配置中心可能覆盖 collusion_size; 以 --collusion_sizes 的第一个为准,
+        # 保证日志里的"抗合谋配置 K=..."与实际评测的规模一致。
+        args.collusion_size = args.collusion_eval_sizes[0]
+
         spec, presets = resolve_collusion_spec(
             args.collusion_size, args.model_name, args.collusion_size_configs)
+        if len(args.collusion_eval_sizes) > 1:
+            logging.info(
+                f'[抗合谋] 本次训练将同时评测合谋规模 {args.collusion_eval_sizes} '
+                f'(各规模独立抽样、独立归因)')
 
-        # 用配置表里的规格覆盖客户端数（配置表是权威来源）
-        args.client_num = spec.client_num
+        # 客户端数：
+        #   - 显式给了 --client_num 时以命令行为准（用于 7/13/21 对比实验），
+        #     并校验对应密钥矩阵目录存在；
+        #   - 否则用配置表里的规格（配置表是默认来源）。
+        explicit_client_num = any(
+            t == '--client_num' or t.startswith('--client_num=')
+            for t in sys.argv[1:])
+        if explicit_client_num:
+            spec.client_num = int(args.client_num)
+        else:
+            args.client_num = spec.client_num
         args.collusion_K = spec.design_K
         args.collusion_spec = spec
         args.collusion_presets = presets
@@ -558,6 +616,15 @@ def parser_args():
                         help='enable collusion attribution: identify which K clients colluded')
     parser.add_argument('--collusion_size', type=int, default=2,
                         help='number of colluding clients to simulate (>=2)')
+    parser.add_argument('--collusion_interval', type=int, default=10,
+                        help='每 N 轮模拟一次合谋攻击 (默认 10; set 0 关闭)。'
+                             '与 --leak_interval (单客户端泄漏) 相互独立。')
+    parser.add_argument('--collusion_sizes', type=str, default=None,
+                        help='一次联邦训练内同时评测多个合谋规模, 逗号分隔, 例如 "2,3"。'
+                             '每轮对每个 K 各抽一组合谋者并各做一次归因, '
+                             '避免为每个 K 重复跑整套联邦学习。'
+                             '给出时优先于 --collusion_size。'
+                             '注意: 配置表按第一个 K 解析 client_num 与密钥矩阵目录。')
     parser.add_argument('--collusion_size_configs', type=str, default=None,
                         help='抗合谋评测配置表 (JSON 字符串或文件路径)。'
                              '把"合谋规模 K + 模型类型 -> 密钥矩阵规格"做成显式配置，'
@@ -568,9 +635,36 @@ def parser_args():
     parser.add_argument('--collusion_leak_stage', type=str, default='pre_training',
                         choices=['pre_training', 'post_training'],
                         help='collusion stage: average customized models (pre) or trained models (post)')
+
+    # ===================== 合谋者的攻击方式 =====================
+    parser.add_argument('--collusion_attack_mode', type=str, default='all',
+                        choices=['none', 'finetune', 'gaussian_noise', 'all'],
+                        help='colluders 在联邦平均前的额外动作: '
+                             'none=直接平均并泄露 (原威胁模型); '
+                             'finetune=各自在私有数据上微调 N 轮后再平均; '
+                             'gaussian_noise=各自在专属水印区域叠加高斯噪声后再平均; '
+                             'all=同一次联邦训练里三种攻击并排评测 (推荐用于完整记录)')
+    parser.add_argument('--collusion_ft_epochs', type=int, default=5,
+                        help='finetune 模式下每个合谋者的微调轮数 (默认 10)')
+    parser.add_argument('--collusion_ft_lr', type=float, default=None,
+                        help='finetune 模式的学习率; 默认沿用 --lr')
+    parser.add_argument('--collusion_noise_weak', type=float, default=0.01,
+                        help='gaussian_noise 模式等级1 (weak) 的噪声尺度, 相对水印均值')
+    parser.add_argument('--collusion_noise_medium', type=float, default=0.05,
+                        help='gaussian_noise 模式等级2 (medium) 的噪声尺度')
+    parser.add_argument('--collusion_noise_strong', type=float, default=0.10,
+                        help='gaussian_noise 模式等级3 (strong) 的噪声尺度')
     # 注：抗合谋的威胁模型是**纯参数平均**，因此刻意不提供噪声攻击选项。
     # 见证点计数解码依赖 L[p] = (m_p/K)*e_p + (1-m_p/K)*b_p，
     # 该等式只在纯平均下精确成立。
+
+    # ========================= ΔPCC 侵权评估 ========================
+    parser.add_argument('--no_delta_pcc', action='store_true', default=False,
+                        help='disable ΔPCC infringement evaluation for collusion leakage')
+    parser.add_argument('--perf_fail_ratio', type=float, default=0.5,
+                        help='ΔPCC: tolerated performance drop ratio (default 0.5)')
+    parser.add_argument('--tau_abs', type=float, default=0.01,
+                        help='ΔPCC: absolute lower bound of tau (default 0.01)')
 
     # ========================= 见证点密钥 / 冻结 ========================
     parser.add_argument('--witness_secret', type=str, default=None,
@@ -858,6 +952,12 @@ def parser_args():
         1: args.leak_noise_weak,
         2: args.leak_noise_medium,
         3: args.leak_noise_strong,
+    }
+    # 合谋场景的三档噪声 (与单客户端泄漏同一套语义: 相对水印均值的比例)
+    args.collusion_noise_configs = {
+        1: args.collusion_noise_weak,
+        2: args.collusion_noise_medium,
+        3: args.collusion_noise_strong,
     }
 
     return args

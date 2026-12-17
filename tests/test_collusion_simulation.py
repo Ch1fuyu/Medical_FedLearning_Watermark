@@ -36,6 +36,14 @@ def build_server(collusion_size=2, stage="pre_training", enable=True):
         enable_collusion_detection=enable,
         collusion_size=collusion_size,
         collusion_leak_stage=stage,
+        # 攻击模式默认关闭；新增的两种合谋攻击由专门用例覆盖
+        collusion_attack_mode="none",
+        # 默认每 10 轮才模拟合谋；单元测试在第 0 轮调用, 因此这里设 1。
+        # 间隔语义本身由 test_collusion_interval 覆盖。
+        collusion_interval=1,
+        collusion_ft_epochs=10,
+        collusion_ft_lr=None,
+        collusion_noise_configs={1: 0.01, 2: 0.05, 3: 0.10},
     )
     srv = FLServer.__new__(FLServer)
     srv.args = args
@@ -44,6 +52,10 @@ def build_server(collusion_size=2, stage="pre_training", enable=True):
     srv.customized_models = {}
     srv.collusion_detection_results = []
     srv.leakage_records = []
+    # ΔPCC 在测试里关闭（需要重建器与 MNIST，代价高）。
+    # 生产代码用 getattr 兜底，这里显式给出以避免依赖属性存在性。
+    srv._delta_pcc_enabled = False
+    srv._delta_pcc_evaluator = None
     return srv
 
 
@@ -135,8 +147,19 @@ def test_detect_collusion():
               f"检出={result['detected_colluders']} "
               f"估计规模={result['estimated_size']} "
               f"{'OK' if result['is_correct'] else 'FAIL'}")
+
+        # P0/P1 新增记录字段必须被真实填充
+        assert result['decoder'] == 'count', f"应走计数解码, 实际 {result['decoder']}"
+        assert result['abstained'] is False, "本用例不应弃权"
+        assert result['n_points'] is not None and result['n_points'] > 0
+        assert result['size_error'] == 0, \
+            f"规模估计应精确, 实际 size_error={result['size_error']}"
+        assert result['per_size_error'], "应记录 V 形残差曲线"
+        assert len(result['actual_colluders']) in result['per_size_error'], \
+            f"V 形曲线应覆盖真实规模, 键={sorted(result['per_size_error'])}"
+
     assert ok == T, f"归因准确率 {ok}/{T}"
-    print(f"  [OK] 归因 {ok}/{T}")
+    print(f"  [OK] 归因 {ok}/{T} (含 P0/P1 字段校验)")
 
 
 def test_post_training_stage():
@@ -187,6 +210,163 @@ def test_pure_averaging_attack():
     print(f"  纯平均攻击下归因 {ok}/{T}")
     assert ok == T
     print("  [OK] 纯参数平均攻击下归因正确")
+
+
+def test_gaussian_noise_attack():
+    """合谋前每个合谋者在自己的水印区域叠加三档高斯噪声，再平均泄露。
+
+    期望:
+      - 产生 noise1/2/3 三个档位的泄漏模型；
+      - 每个档位各有一条归因记录；
+      - 三档噪声越强，ΔPCC 基准(纯平均)与泄漏模型的差异不应更小。
+    """
+    print("== test_gaussian_noise_attack ==")
+    srv = build_server(collusion_size=2)
+    make_customized_models(srv, seed=4)
+    srv.args.collusion_attack_mode = "gaussian_noise"
+    idxs = list(range(N))
+
+    for t in range(3):
+        np.random.seed(4000 + t)
+        before = len(srv.collusion_detection_results)
+        info = srv._simulate_collusion_leakage(0, idxs, local_ws=None)
+        assert info is not None
+        assert info['attack_mode'] == 'gaussian_noise'
+        assert set(info['attacked_models'].keys()) == {'noise1', 'noise2', 'noise3'}
+        # 三档噪声互不相同 (噪声只注入水印位置, 需整体比较而非单个参数)
+        m1 = info['attacked_models']['noise1']
+        m3 = info['attacked_models']['noise3']
+        diff = sum(float((m1[k] - m3[k]).abs().sum())
+                   for k in m1 if isinstance(m1[k], torch.Tensor))
+        assert diff > 0, "强弱噪声不应相同"
+
+        srv._detect_collusion_leakage(info, idxs)
+        recs = srv.collusion_detection_results[before:]
+        assert len(recs) == 3, f"三档应各记一条, 实际 {len(recs)}"
+        assert {r['attack_variant'] for r in recs} == {'noise1', 'noise2', 'noise3'}
+        for r in recs:
+            print(f"  轮{t} 档位={r['attack_variant']} 实际={r['actual_colluders']} "
+                  f"检出={r['detected_colluders']} {'OK' if r['is_correct'] else 'FAIL'}")
+    print("  [OK] 三档水印加噪攻击均可记录并归因")
+
+
+def test_finetune_attack():
+    """合谋前每个合谋者在自己私有数据上微调 10 轮，再平均泄露。
+
+    微调需要真实数据加载器与 trainer，这里用桩替代:
+      - local_train_loader: {cid: 占位对象}
+      - _fine_tune_colluder: 返回"模型 + 固定漂移"，模拟微调改变了参数。
+    """
+    print("== test_finetune_attack ==")
+    srv = build_server(collusion_size=2)
+    make_customized_models(srv, seed=5)
+    srv.args.collusion_attack_mode = "finetune"
+    idxs = list(range(N))
+    loader = {cid: object() for cid in range(N)}
+
+    calls = []
+
+    def fake_finetune(model_state, dataloader, epochs, lr=None, current_epoch=0, client_id=None):
+        calls.append(epochs)
+        return {k: (v + 0.01 * torch.randn_like(v)
+                    if isinstance(v, torch.Tensor) and v.dtype.is_floating_point
+                    else v) for k, v in model_state.items()}
+
+    srv._fine_tune_colluder = fake_finetune
+
+    np.random.seed(5000)
+    info = srv._simulate_collusion_leakage(0, idxs, local_ws=None,
+                                          local_train_loader=loader)
+    assert info is not None
+    assert info['attack_mode'] == 'finetune'
+    assert calls and all(c == 10 for c in calls), f"应按 10 轮微调, 实际 {calls}"
+    assert len(calls) == len(info['colluders']), "每个合谋者都应微调一次"
+
+    result = srv._detect_collusion_leakage(info, idxs)
+    assert result['attack_variant'] == 'finetune'
+    print(f"  微调后: 实际={result['actual_colluders']} "
+          f"检出={result['detected_colluders']} "
+          f"{'OK' if result['is_correct'] else 'FAIL'}")
+    print("  [OK] 私有微调攻击可仿真并归因")
+
+
+def test_collusion_interval():
+    """合谋攻击每 N 轮模拟一次 (默认 10), 不依赖 leak_interval。"""
+    print("== test_collusion_interval ==")
+    srv = build_server(collusion_size=2)
+    make_customized_models(srv, seed=8)
+    srv.args.collusion_interval = 10
+    srv.args.leak_interval = 1      # 单客户端泄漏仍是每轮, 不应影响合谋节奏
+    idxs = list(range(N))
+
+    np.random.seed(8000)
+    fired = []
+    for epoch in range(30):
+        info = srv._simulate_collusion_leakage(epoch, idxs, local_ws=None)
+        if info is not None:
+            fired.append(epoch + 1)
+    assert fired == [10, 20, 30], f"应在第 10/20/30 轮触发, 实际 {fired}"
+
+    # 0 表示关闭
+    srv.args.collusion_interval = 0
+    assert srv._simulate_collusion_leakage(9, idxs, local_ws=None) is None
+    print(f"  触发轮次 = {fired}, 设为 0 时关闭")
+    print("  [OK] 合谋攻击按独立间隔触发")
+
+
+def test_multiple_sizes_same_run():
+    """--collusion_sizes "2,3": 同一次联邦训练里同时评测两个合谋规模。"""
+    print("== test_multiple_sizes_same_run ==")
+    srv = build_server(collusion_size=2)
+    make_customized_models(srv, seed=6)
+    srv.args.collusion_eval_sizes = [2, 3]
+    idxs = list(range(N))
+
+    np.random.seed(6000)
+    for K in srv.args.collusion_eval_sizes:
+        info = srv._simulate_collusion_leakage(0, idxs, local_ws=None, K=K)
+        assert info is not None and info['K'] == K
+        assert len(info['colluders']) == K
+        srv._detect_collusion_leakage(info, idxs)
+
+    recs = srv.collusion_detection_results
+    assert {r['collusion_size'] for r in recs} == {2, 3}, \
+        f"应同时记录 K=2 与 K=3, 实际 {[r['collusion_size'] for r in recs]}"
+    print(f"  同一次训练内的记录: {[(r['collusion_size'], r['attack_variant'], r['is_correct']) for r in recs]}")
+    print("  [OK] 多个合谋规模可在同一次联邦训练内并行评测")
+
+
+def test_all_attack_modes_same_run():
+    """--collusion_attack_mode all: 同一次联邦训练里三种攻击并排评测。"""
+    print("== test_all_attack_modes_same_run ==")
+    srv = build_server(collusion_size=2)
+    make_customized_models(srv, seed=9)
+    srv.args.collusion_attack_mode = "all"
+    idxs = list(range(N))
+    loader = {cid: object() for cid in range(N)}
+
+    def fake_finetune(model_state, dataloader, epochs, lr=None, current_epoch=0, client_id=None):
+        return {k: (v + 0.01 * torch.randn_like(v)
+                    if isinstance(v, torch.Tensor) and v.dtype.is_floating_point
+                    else v) for k, v in model_state.items()}
+
+    srv._fine_tune_colluder = fake_finetune
+
+    np.random.seed(9000)
+    before = len(srv.collusion_detection_results)
+    info = srv._simulate_collusion_leakage(0, idxs, local_ws=None,
+                                          local_train_loader=loader)
+    assert info is not None and info['attack_mode'] == 'all'
+    assert set(info['attacked_models'].keys()) == {
+        'none', 'finetune', 'noise1', 'noise2', 'noise3'}
+
+    srv._detect_collusion_leakage(info, idxs)
+    recs = srv.collusion_detection_results[before:]
+    assert len(recs) == 5, f"应有 5 条记录, 实际 {len(recs)}"
+    assert {r['attack_variant'] for r in recs} == {
+        'none', 'finetune', 'noise1', 'noise2', 'noise3'}
+    print(f"  一次训练内的档位: {sorted(r['attack_variant'] for r in recs)}")
+    print("  [OK] 三种合谋攻击可在同一次联邦训练内并行评测")
 
 
 def test_disabled():
@@ -257,6 +437,11 @@ def main():
     test_detect_collusion()
     test_post_training_stage()
     test_pure_averaging_attack()
+    test_gaussian_noise_attack()
+    test_finetune_attack()
+    test_collusion_interval()
+    test_multiple_sizes_same_run()
+    test_all_attack_modes_same_run()
     test_disabled()
     test_disable_single_client_leak()
     print("\n合谋仿真集成测试全部通过 ✅")
