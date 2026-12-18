@@ -694,8 +694,8 @@ class WatermarkReconstructor:
         # 计算ΔPCC = Δperf / τ
         delta_pcc = delta_perf / self.tau if self.tau > 0 else float('inf')
         
-        # 侵权判断: ΔPCC >= 1 (性能变化超出容忍阈值 τ) 表示侵权
-        infringement_detected = delta_pcc >= 1.0
+        # 侵权判断: ΔPCC < 1 (水印相关性不足) 表示侵权
+        infringement_detected = delta_pcc < 1.0
         
         return {
             'delta_pcc': delta_pcc,

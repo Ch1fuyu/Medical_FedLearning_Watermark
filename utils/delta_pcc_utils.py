@@ -120,10 +120,10 @@ def evaluate_delta_pcc(original_model_state, current_model_state, reconstructor,
             delta_pcc = float('inf')
         
         # 8. 判断侵权
-        # ΔPCC = 性能变化量 / τ, 是"水印被破坏程度"相对容忍阈值的倍数:
-        #   ΔPCC >= 1  -> 变化超出容忍范围 -> 侵权
-        #   ΔPCC <  1  -> 仍在容忍范围内     -> 不侵权
-        is_infringement = delta_pcc >= 1.0
+        # ΔPCC 衡量水印与原始水印的相关性, 越接近 1 说明水印越完整:
+        #   ΔPCC <  1  -> 水印被破坏, 相关性不足 -> 侵权
+        #   ΔPCC >= 1 -> 水印基本保留            -> 不侵权
+        is_infringement = delta_pcc < 1.0
         result_text = "侵权" if is_infringement else "不侵权"
 
         return {
