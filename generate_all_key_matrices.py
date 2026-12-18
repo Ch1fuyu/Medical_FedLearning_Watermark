@@ -19,7 +19,8 @@
 ----
 ::
 
-    # 1) 生成抗合谋分支所需的全部密钥矩阵（按配置表自动枚举）
+    # 1) 直接运行: 生成 三个数据集 × 两个模型 × 客户端数 7/13/21
+    #    （默认 chestmnist/cifar10/cifar100 × alexnet/resnet × 7/13/21）
     python generate_all_key_matrices.py
 
     # 2) 同时生成默认分支（传统水印基线）的密钥矩阵
@@ -29,8 +30,10 @@
     python generate_all_key_matrices.py --datasets chestmnist
 
     # 4) 只生成指定模型 / 客户端数
+    #    --client_nums 会给配置表中的每个 (数据集, 模型) 都铺上这些客户端数,
+    #    一条命令即可准备好 7/13/21 三套密钥矩阵与见证点布局。
     python generate_all_key_matrices.py --models resnet alexnet \
-        --client_nums 10
+        --client_nums 7 13 21
 
     # 5) 覆盖已存在的（默认跳过）
     python generate_all_key_matrices.py --force
@@ -74,6 +77,12 @@ if ROOT not in sys.path:
 #: 抗合谋配置表里出现的模型类型
 KNOWN_MODELS = ('resnet', 'alexnet')
 
+#: 直接运行（不带参数）时生成的规模:
+#: 三个数据集 × 两个模型 × 三种客户端数。
+SWEEP_DATASETS = ('chestmnist', 'cifar10', 'cifar100')
+SWEEP_MODELS = KNOWN_MODELS
+SWEEP_CLIENT_NUMS = (7, 13, 21)
+
 #: 默认分支（传统水印基线）默认生成的客户端数
 DEFAULT_CLIENT_NUMS = (5, 10, 20, 50)
 
@@ -98,7 +107,10 @@ def discover_specs(datasets: Optional[List[str]] = None,
     Args:
         datasets: 只保留这些数据集；None 表示全部。
         models: 只保留这些模型；None 表示全部。
-        client_nums: 只保留这些客户端数；None 表示全部。
+        client_nums: 指定时，对配置表出现的每个 (数据集, 模型) 都生成
+            这些客户端数的规格（即使配置表里没有该客户端数条目）。
+            例如 ``--client_nums 7 13 21`` 会一次铺好 7/13/21 三套。
+            None 表示按配置表原样枚举。
 
     Returns:
         规格列表，每项为 ``{'dataset', 'model', 'client_num', 'design_K'}``，
@@ -106,7 +118,9 @@ def discover_specs(datasets: Optional[List[str]] = None,
     """
     from utils.collusion_presets import load_presets
 
-    specs: Dict[Tuple[str, str, int], Dict] = {}
+    # design_K: 各 (模型) 在配置表里的最大值, 作为补齐规格时的默认容量。
+    design_k_by_model: Dict[str, int] = {}
+    config_client_nums: Dict[Tuple[str, str], set] = {}
 
     config_files = sorted(
         f for f in os.listdir(_config_dir())
@@ -122,29 +136,28 @@ def discover_specs(datasets: Optional[List[str]] = None,
 
         for (size, model), spec in presets.items():
             dataset = spec.dataset or 'chestmnist'
-            key = (dataset, model, spec.client_num)
-            if key in specs:
-                # 同一组合出现多次：保留 design_K 最大（最宽松）的那次
-                if spec.design_K and spec.design_K > specs[key]['design_K']:
-                    specs[key]['design_K'] = spec.design_K
-                continue
-            specs[key] = {
-                'dataset': dataset,
-                'model': model,
-                'client_num': spec.client_num,
-                'design_K': spec.design_K if spec.design_K else size,
-            }
+            dk = spec.design_K if spec.design_K else size
+            design_k_by_model[model] = max(
+                design_k_by_model.get(model, 0), int(dk))
+            config_client_nums.setdefault((dataset, model), set()).add(
+                spec.client_num)
 
-    # 过滤
+    # 以 "数据集 × 模型" 为枚举主体: 配置表里没有的数据集也会被生成,
+    # 因此直接运行即可铺好 三个数据集 × 两个模型 × 三种客户端数。
     out = []
-    for (dataset, model, client_num), spec in specs.items():
-        if datasets and dataset not in datasets:
-            continue
-        if models and model not in models:
-            continue
-        if client_nums and client_num not in client_nums:
-            continue
-        out.append(spec)
+    ds_list = datasets or list(SWEEP_DATASETS)
+    md_list = models or list(KNOWN_MODELS)
+    cn_list = client_nums or list(SWEEP_CLIENT_NUMS)
+    for dataset in ds_list:
+        for model in md_list:
+            for n in cn_list:
+                out.append({
+                    'dataset': dataset,
+                    'model': model,
+                    'client_num': int(n),
+                    'design_K': design_k_by_model.get(
+                        model, max(cn_list)),
+                })
 
     out.sort(key=lambda s: (s['dataset'], s['model'], s['client_num']))
     return out
@@ -309,13 +322,14 @@ def main() -> int:
         description='批量生成各种配置下的密钥矩阵与见证点布局',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__)
-    parser.add_argument('--datasets', nargs='+', default=None,
-                        help='只生成这些数据集（默认按配置表自动枚举）')
-    parser.add_argument('--models', nargs='+', default=None,
+    parser.add_argument('--datasets', nargs='+', default=list(SWEEP_DATASETS),
+                        help=f'要生成的数据集（默认 {list(SWEEP_DATASETS)}）')
+    parser.add_argument('--models', nargs='+', default=list(SWEEP_MODELS),
                         choices=list(KNOWN_MODELS),
-                        help='只生成这些模型（默认按配置表自动枚举）')
-    parser.add_argument('--client_nums', nargs='+', type=int, default=None,
-                        help='只生成这些客户端数（默认按配置表自动枚举）')
+                        help=f'要生成的模型（默认 {list(SWEEP_MODELS)}）')
+    parser.add_argument('--client_nums', nargs='+', type=int,
+                        default=list(SWEEP_CLIENT_NUMS),
+                        help=f'客户端数（默认 {list(SWEEP_CLIENT_NUMS)}）')
     parser.add_argument('--include-default', action='store_true',
                         help='同时生成默认分支（传统水印基线）的密钥矩阵')
     parser.add_argument('--default-datasets', nargs='+', default=None,
