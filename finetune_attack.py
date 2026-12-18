@@ -806,20 +806,14 @@ def main():
     # 解析微调攻击特定的命令行参数
     parser = argparse.ArgumentParser(description='微调攻击实验')
     parser.add_argument('--model_path', type=str, 
-                       default='./save/alexnet/chestmnist/202606081322_reg_ablation_Dp_0.1_iid_True_wm_enhanced_ep_150_le_2_cn_5_fra_1.0000_auc_0.7706_drift_margin_enhanced.pkl',
+                       default='./save/alexnet/chestmnist/202612172256_Dp_0.1_iid_True_wm_enhanced_ep_150_le_2_cn_21_fra_1.0000_auc_0.7633_enhanced.pkl',
                        help='模型文件路径')
-    parser.add_argument('--model_type', type=str, default='alexnet',
-                       choices=['resnet', 'alexnet'],
-                       help='模型类型')
-    parser.add_argument('--client_num', type=int, default=5,
-                       help='客户端数量')
-    parser.add_argument('--dataset', type=str, default='chestmnist',
-                       choices=['cifar10', 'cifar100', 'chestmnist'],
-                       help='数据集类型')
-    parser.add_argument('--key_matrix_profile', type=str, default='default',
-                       choices=['default', 'collusion'],
-                       help='key matrix profile: default=save/key_matrix, '
-                            'collusion=save/key_matrix_collusion')
+    # model_type / client_num / dataset 不再作为参数:
+    # 一律从 pkl 的 arguments 自动推导 (见下方 "从 pkl 自动推断")。
+    parser.add_argument('--key_matrix_profile', type=str, default='auto',
+                       choices=['auto', 'default', 'collusion'],
+                       help='key matrix profile: auto=按磁盘存在自动选择(默认), '
+                            'default=save/key_matrix, collusion=save/key_matrix_collusion')
     parser.add_argument('--autoencoder_dir', type=str, 
                        default=os.path.join(PROJECT_ROOT, 'save', 'autoencoder'),
                        help='自编码器目录')
@@ -837,6 +831,28 @@ def main():
 
     # 解析命令行参数
     cmd_args = parser.parse_args()
+
+    # ---- 从 pkl 的 arguments 自动推断 dataset / model_type / client_num ----
+    # 这三个值不再从命令行传入, 一律以 checkpoint 为准。
+    _ckpt_args = {}
+    if os.path.exists(cmd_args.model_path):
+        try:
+            _ck = torch.load(cmd_args.model_path, map_location='cpu',
+                             weights_only=False)
+            _ckpt_args = _ck.get('arguments', {}) or {}
+        except Exception:  # noqa: BLE001
+            _ckpt_args = {}
+
+    _model_info = extract_model_info_from_path(cmd_args.model_path)
+    cmd_args.client_num = int(_ckpt_args.get('client_num', 5))
+    cmd_args.dataset = str(_ckpt_args.get(
+        'dataset', _model_info.get('dataset', 'chestmnist')))
+    _ck_model = _ckpt_args.get('model_name')
+    cmd_args.model_type = (
+        _ck_model if _ck_model in ('alexnet', 'resnet')
+        else _model_info.get('model_name', 'alexnet'))
+    print(f"🔎 推断参数: dataset={cmd_args.dataset}, "
+          f"model_type={cmd_args.model_type}, client_num={cmd_args.client_num}")
     
     # 合并参数：命令行参数优先，否则使用args.py中的参数
     args = argparse.Namespace()
@@ -853,22 +869,37 @@ def main():
     
     # 固定密钥矩阵路径（基于项目根目录，兼容从任意目录运行）
     # profile 让不同实验分支使用互不干扰的目录（save/ 未纳入 git 管理）
-    KEY_MATRIX_BASE_DIR = os.path.join(
-        PROJECT_ROOT,
-        'save', 'key_matrix_collusion'
-        if getattr(cmd_args, 'key_matrix_profile', 'default') == 'collusion'
-        else 'key_matrix')
+    #   auto(默认): 抗合谋目录存在则用它, 否则用默认目录
+    #   default   : save/key_matrix[_<dataset>]
+    #   collusion : save/key_matrix_collusion[_<dataset>]
+    from utils.args import default_key_matrix_dir
     from utils.key_matrix_utils import get_key_matrix_path
-    
+
     # 从模型路径自动推断正确的模型类型
     model_info = extract_model_info_from_path(args.model_path)
     inferred_model_type = model_info.get('model_name', cmd_args.model_type)
-    
+
     print(f"🔍 从模型路径推断的模型类型: {inferred_model_type}")
     print(f"   原指定的模型类型: {cmd_args.model_type}")
-    
+
+    _profile = getattr(cmd_args, 'key_matrix_profile', 'auto')
+    _collusion_dir = os.path.join(
+        PROJECT_ROOT, default_key_matrix_dir('collusion', args.dataset))
+    _default_dir = os.path.join(
+        PROJECT_ROOT, default_key_matrix_dir('default', args.dataset))
+    if _profile == 'collusion':
+        KEY_MATRIX_BASE_DIR = _collusion_dir
+    elif _profile == 'default':
+        KEY_MATRIX_BASE_DIR = _default_dir
+    else:  # auto
+        _probe = get_key_matrix_path(
+            _collusion_dir, inferred_model_type, cmd_args.client_num)
+        KEY_MATRIX_BASE_DIR = (
+            _collusion_dir if os.path.isdir(_probe) else _default_dir)
+
     # 使用推断的模型类型生成密钥矩阵路径
     args.key_matrix_path = get_key_matrix_path(KEY_MATRIX_BASE_DIR, inferred_model_type, cmd_args.client_num)
+    print(f"🔑 密钥矩阵 profile: {_profile} -> {KEY_MATRIX_BASE_DIR}")
     
     # 从args.py获取其他必要参数
     args.data_root = base_args.data_root if base_args else './data'

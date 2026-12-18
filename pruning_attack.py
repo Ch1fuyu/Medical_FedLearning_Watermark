@@ -545,42 +545,70 @@ def main():
     parser.add_argument('--autoencoder_dir', type=str, 
                        default=os.path.join(PROJECT_ROOT, 'save', 'autoencoder'),
                        help='自编码器目录')
-    parser.add_argument('--model_type', type=str, default='alexnet',
-                       choices=['resnet', 'alexnet'],
-                       help='模型类型')
-    parser.add_argument('--client_num', type=int, default=5,
-                       help='客户端数量')
-    parser.add_argument('--key_matrix_profile', type=str, default='default',
-                       choices=['default', 'collusion'],
-                       help='key matrix profile: default=save/key_matrix, '
-                            'collusion=save/key_matrix_collusion')
+    # model_type / client_num 不再作为参数:
+    # 一律从 pkl 的 arguments 自动推导 (见下方 "从 pkl 自动推断")。
+    parser.add_argument('--key_matrix_profile', type=str, default='auto',
+                       choices=['auto', 'default', 'collusion'],
+                       help='key matrix profile: auto=按磁盘存在自动选择(默认), '
+                            'default=save/key_matrix, collusion=save/key_matrix_collusion')
     args = parser.parse_args()
     
-    # 固定密钥矩阵路径（基于项目根目录，兼容从任意目录运行）
-    # profile 让不同实验分支使用互不干扰的目录（save/ 未纳入 git 管理）
-    KEY_MATRIX_BASE_DIR = os.path.join(
-        PROJECT_ROOT,
-        'save', 'key_matrix_collusion'
-        if getattr(args, 'key_matrix_profile', 'default') == 'collusion'
-        else 'key_matrix')
-    from utils.key_matrix_utils import get_key_matrix_path
-    args.key_matrix_path = get_key_matrix_path(KEY_MATRIX_BASE_DIR, args.model_type, args.client_num)
+    # ---- 从 pkl 的 arguments 自动推断 model_type / client_num ----
+    # 这两个值不再从命令行传入, 一律以 checkpoint 为准。
+    _ckpt_args = {}
+    if os.path.exists(args.model_path):
+        try:
+            _ck = torch.load(args.model_path, map_location='cpu',
+                             weights_only=False)
+            _ckpt_args = _ck.get('arguments', {}) or {}
+        except Exception:  # noqa: BLE001
+            _ckpt_args = {}
+
+    args.client_num = int(_ckpt_args.get('client_num', 5))
+    if _ckpt_args.get('model_name') in ('alexnet', 'resnet'):
+        args.model_type = str(_ckpt_args['model_name'])
+    print(f"🔎 推断参数: model_type={args.model_type}, "
+          f"client_num={args.client_num}")
     
     # 设置设备
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     # 模型路径
     model_path = args.model_path
-    
-    # 密钥矩阵目录
-    key_matrix_dir = args.key_matrix_path
     autoencoder_dir = args.autoencoder_dir
     
     # 加载主任务模型
     model, model_info = load_main_task_model(model_path, device)
     
     # 根据模型信息加载相应的测试数据
-    dataset_name = model_info.get('dataset', 'chestmnist')
+    dataset_name = model_info.get('dataset', 'chestmnist') if model_info else 'chestmnist'
     test_loader = load_test_data(dataset_name, batch_size=128)
+
+    # ---- 密钥矩阵路径（依赖数据集, 因此放在模型加载之后）----
+    # 固定密钥矩阵路径（基于项目根目录，兼容从任意目录运行）
+    # profile 让不同实验分支使用互不干扰的目录（save/ 未纳入 git 管理）
+    #   auto(默认): 抗合谋目录存在则用它, 否则用默认目录
+    #   default   : save/key_matrix[_<dataset>]
+    #   collusion : save/key_matrix_collusion[_<dataset>]
+    from utils.args import default_key_matrix_dir
+    from utils.key_matrix_utils import get_key_matrix_path
+
+    _collusion_dir = os.path.join(
+        PROJECT_ROOT, default_key_matrix_dir('collusion', dataset_name))
+    _default_dir = os.path.join(
+        PROJECT_ROOT, default_key_matrix_dir('default', dataset_name))
+    if args.key_matrix_profile == 'collusion':
+        KEY_MATRIX_BASE_DIR = _collusion_dir
+    elif args.key_matrix_profile == 'default':
+        KEY_MATRIX_BASE_DIR = _default_dir
+    else:  # auto
+        _probe = get_key_matrix_path(
+            _collusion_dir, args.model_type, args.client_num)
+        KEY_MATRIX_BASE_DIR = (
+            _collusion_dir if os.path.isdir(_probe) else _default_dir)
+
+    args.key_matrix_path = get_key_matrix_path(KEY_MATRIX_BASE_DIR, args.model_type, args.client_num)
+    key_matrix_dir = args.key_matrix_path
+    print(f"🔑 密钥矩阵 profile: {args.key_matrix_profile} -> {KEY_MATRIX_BASE_DIR}")
     
     if model is not None and model_info is not None:
         print(f"开始剪枝攻击实验 (设备: {device})")
