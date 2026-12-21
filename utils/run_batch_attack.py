@@ -146,8 +146,11 @@ def preflight_check(start_idx=0, end_idx=None):
     return unusable
 
 
-def run_pruning_attack(model_path, model_type, client_num, autoencoder_dir):
-    """运行剪枝攻击实验"""
+def run_pruning_attack(model_path, autoencoder_dir):
+    """运行剪枝攻击实验
+
+    model_type / client_num 由 pruning_attack.py 从 pkl 的 arguments 自动推导。
+    """
     print(f"\n{'='*80}")
     print(f"运行剪枝攻击: {model_path}")
     print(f"{'='*80}")
@@ -156,8 +159,6 @@ def run_pruning_attack(model_path, model_type, client_num, autoencoder_dir):
         sys.executable,
         "pruning_attack.py",
         "--model_path", model_path,
-        "--model_type", model_type,
-        "--client_num", str(client_num),
         "--autoencoder_dir", autoencoder_dir,
     ]
 
@@ -168,9 +169,13 @@ def run_pruning_attack(model_path, model_type, client_num, autoencoder_dir):
         return False, f"失败 (退出码: {e.returncode})"
 
 
-def run_finetune_attack(model_path, model_type, client_num, dataset,
-                        autoencoder_dir, finetune_epochs, learning_rate, batch_size, save_mode='paper'):
-    """运行微调攻击实验"""
+def run_finetune_attack(model_path, autoencoder_dir,
+                        finetune_epochs, learning_rate, batch_size, save_mode='paper'):
+    """运行微调攻击实验
+
+    model_type / client_num / dataset 由 finetune_attack.py 从 pkl 的
+    arguments 自动推导。
+    """
     print(f"\n{'='*80}")
     print(f"运行微调攻击: {model_path}")
     print(f"{'='*80}")
@@ -179,9 +184,6 @@ def run_finetune_attack(model_path, model_type, client_num, dataset,
         sys.executable,
         "finetune_attack.py",
         "--model_path", model_path,
-        "--model_type", model_type,
-        "--client_num", str(client_num),
-        "--dataset", dataset,
         "--autoencoder_dir", autoencoder_dir,
         "--finetune_epochs", str(finetune_epochs),
         "--learning_rate", str(learning_rate),
@@ -230,8 +232,6 @@ def run_all_pruning_experiments(autoencoder_dir=None, start_idx=0, end_idx=None)
 
         success, result = run_pruning_attack(
             model_path=model_path,
-            model_type=exp["model"],
-            client_num=exp["clients"],
             autoencoder_dir=autoencoder_dir
         )
 
@@ -282,9 +282,6 @@ def run_all_finetune_experiments(autoencoder_dir=None,
 
         success, result = run_finetune_attack(
             model_path=model_path,
-            model_type=exp["model"],
-            client_num=exp["clients"],
-            dataset=exp["dataset"],
             autoencoder_dir=autoencoder_dir,
             finetune_epochs=finetune_epochs,
             learning_rate=learning_rate,
