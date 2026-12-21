@@ -24,6 +24,9 @@ ChestMNIST 为 NIH ChestX-ray14 的 14 类多标签数据集：
     python utils/visualize_multilabel_samples.py
     python utils/visualize_multilabel_samples.py --num 3 --split train --seed 0 \
         --out save/image/chestmnist_multilabel.png
+    # 输出高清 PDF（按 --out 的扩展名自动判断格式）
+    python utils/visualize_multilabel_samples.py --num 3 --tile_size 512 \
+        --pdf_scale 4 --dpi 600 --out save/image/chestmnist_multilabel.pdf
 """
 
 import argparse
@@ -147,24 +150,33 @@ def draw_labels_on_image(img, label_names, font, line_h=22, margin=6):
     return Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
 
 
-def build_figure(picked, images, labels, tile_size=256, padding=16, font=None):
-    """把样本横向拼成一行，每张图左下角叠加红色标签文字。"""
-    n = len(picked)
-    cell_w = tile_size
-    cell_h = tile_size
+def build_figure(picked, images, labels, tile_size=256, padding=16, font=None,
+                 scale=1, font_size=18):
+    """把样本横向拼成一行，每张图左下角叠加红色标签文字。
 
-    W = n * cell_w + (n + 1) * padding
-    H = cell_h + 2 * padding
+    scale > 1 时按倍数放大画布并用 LANCZOS 重采样，用于输出高清 PDF。
+    """
+    n = len(picked)
+    cell_w = tile_size * scale
+    cell_h = tile_size * scale
+    pad = padding * scale
+
+    W = n * cell_w + (n + 1) * pad
+    H = cell_h + 2 * pad
 
     canvas = Image.new("RGB", (W, H), (255, 255, 255))
+    if scale != 1:
+        font = _load_font(font_size * scale)
+    line_h = 22 * scale
+    margin = 6 * scale
 
     for k, idx in enumerate(picked):
-        x = padding + k * (cell_w + padding)
-        y = padding
+        x = pad + k * (cell_w + pad)
+        y = pad
 
-        pil = to_pil(images[idx]).resize((tile_size, tile_size), Image.Resampling.BILINEAR)
+        pil = to_pil(images[idx]).resize((cell_w, cell_h), Image.Resampling.LANCZOS)
         _, en = describe(idx, labels)
-        pil = draw_labels_on_image(pil, en, font)
+        pil = draw_labels_on_image(pil, en, font, line_h=line_h, margin=margin)
         canvas.paste(pil, (x, y))
 
     return canvas
@@ -181,7 +193,11 @@ def main():
     parser.add_argument("--tile_size", type=int, default=256, help="单张图显示尺寸")
     parser.add_argument("--font_size", type=int, default=18, help="标签字体大小")
     parser.add_argument("--seed", type=int, default=1, help="随机种子")
-    parser.add_argument("--out", type=str, default=None, help="输出图片路径")
+    parser.add_argument("--out", type=str, default=None,
+                        help="输出路径；扩展名为 .pdf 时保存高清 PDF，否则保存 PNG")
+    parser.add_argument("--pdf_scale", type=int, default=4,
+                        help="输出 PDF 时的画布放大倍数（越大越清晰，默认 4）")
+    parser.add_argument("--dpi", type=int, default=600, help="PDF 内嵌图像的 DPI（默认 600）")
     args = parser.parse_args()
 
     images, labels = load_split(args.npz, args.split)
@@ -199,15 +215,24 @@ def main():
         for j, e in enumerate(en):
             print(f"     - {j + 1}. {e}")
 
-    font = _load_font(args.font_size)
-    canvas = build_figure(picked, images, labels, tile_size=args.tile_size, font=font)
-
     out_path = args.out or os.path.join(_SCRIPT_DIR, "..", "save", "image",
                                         f"chestmnist_multilabel_{args.split}.png")
     out_path = os.path.abspath(out_path)
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    canvas.save(out_path, format="PNG", optimize=False)
-    print(f"\n[done] 图片已保存到: {out_path} ({canvas.size[0]}x{canvas.size[1]})")
+
+    is_pdf = out_path.lower().endswith(".pdf")
+    scale = max(1, args.pdf_scale) if is_pdf else 1
+    font = _load_font(args.font_size)
+    canvas = build_figure(picked, images, labels, tile_size=args.tile_size,
+                          font=font, scale=scale, font_size=args.font_size)
+
+    if is_pdf:
+        # 以 DPI 换算物理尺寸，保证打印时清晰且尺寸合理
+        dpi = max(72, args.dpi)
+        canvas.save(out_path, format="PDF", resolution=float(dpi))
+    else:
+        canvas.save(out_path, format="PNG", optimize=False)
+    print(f"\n[done] 文件已保存到: {out_path} ({canvas.size[0]}x{canvas.size[1]})")
 
 
 if __name__ == "__main__":
